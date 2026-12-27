@@ -316,3 +316,137 @@ fn detects_html_paths_bare_names_and_sandbox_html_links() {
         Some("index.htm".into())
     );
 }
+
+#[test]
+fn unwraps_tool_call_markdown_and_flag_wrappers_while_keeping_path_parens() {
+    // Tool call wrapper like `Read(~/.cache/demo/preview_01.png)`.
+    let read_line = "● Read(~/.cache/demo/session/preview_01.png) (ctrl+o to expand)";
+    let read_pos = read_line.find("preview_01").unwrap();
+    assert_eq!(
+        file_link_at_byte(read_line, read_pos),
+        Some(FileLink {
+            raw: "~/.cache/demo/session/preview_01.png".into(),
+            path: "~/.cache/demo/session/preview_01.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    // Clicking the tool verb `Read` itself does not fabricate `cwd/Read(...)`.
+    assert_eq!(
+        file_link_at_byte(read_line, read_line.find("Read").unwrap()),
+        None
+    );
+
+    // Multi-argument tool call where a comma or space ends the token before `)`.
+    let multi_arg = "Read(~/dir/shot_(1).png, limit=50) and Bash(./scripts/build.sh --release)";
+    assert_eq!(
+        file_link_at_byte(multi_arg, multi_arg.find("shot_").unwrap()),
+        Some(FileLink {
+            raw: "~/dir/shot_(1).png".into(),
+            path: "~/dir/shot_(1).png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        file_link_at_byte(multi_arg, multi_arg.find("Read").unwrap()),
+        None
+    );
+    assert_eq!(
+        file_link_at_byte(multi_arg, multi_arg.find("build.sh").unwrap()),
+        Some(FileLink {
+            raw: "./scripts/build.sh".into(),
+            path: "./scripts/build.sh".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+
+    // Tool call with line range, outer parens, and inner balanced parentheses in filename.
+    let edit_line = "(Edit(~/dir/shot_(1).png)) and Read(src/main.rs:10-20).";
+    assert_eq!(
+        file_link_at_byte(edit_line, edit_line.find("shot_").unwrap()),
+        Some(FileLink {
+            raw: "~/dir/shot_(1).png".into(),
+            path: "~/dir/shot_(1).png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        file_link_at_byte(edit_line, edit_line.find("src/main.rs").unwrap()),
+        Some(FileLink {
+            raw: "src/main.rs:10-20".into(),
+            path: "src/main.rs".into(),
+            line: Some(10),
+            end_line: Some(20),
+            column: None,
+        })
+    );
+
+    // Markdown inline link `[src/label.png](~/.cache/shot.png)` and image `![a/b](...)`.
+    let md_line = "see [src/label.png](~/.cache/shot.png) and ![a/b](~/.cache/fig.webp).";
+    assert_eq!(
+        file_link_at_byte(md_line, md_line.find("shot.png").unwrap()),
+        Some(FileLink {
+            raw: "~/.cache/shot.png".into(),
+            path: "~/.cache/shot.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        file_link_at_byte(md_line, md_line.find("fig.webp").unwrap()),
+        Some(FileLink {
+            raw: "~/.cache/fig.webp".into(),
+            path: "~/.cache/fig.webp".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+
+    // `--flag=path` and `key=path` forms.
+    let flag_line = "run --config=~/.config/herdr/config.toml file=src/lib.rs:42";
+    assert_eq!(
+        file_link_at_byte(flag_line, flag_line.find("config.toml").unwrap()),
+        Some(FileLink {
+            raw: "~/.config/herdr/config.toml".into(),
+            path: "~/.config/herdr/config.toml".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        file_link_at_byte(flag_line, flag_line.find("src/lib.rs").unwrap()),
+        Some(FileLink {
+            raw: "src/lib.rs:42".into(),
+            path: "src/lib.rs".into(),
+            line: Some(42),
+            end_line: None,
+            column: None,
+        })
+    );
+
+    // Balanced parentheses/brackets inside real path segments stay intact.
+    for path in [
+        "app/(dashboard)/page.tsx",
+        "pages/[id]/index.tsx",
+        "photos/shot_(1).png",
+        "dir/a=b/report.png",
+    ] {
+        let line = format!("open {path} now");
+        let pos = line.find(path).unwrap() + path.len() / 2;
+        assert_eq!(
+            file_link_at_byte(&line, pos).map(|l| l.path),
+            Some(path.into()),
+            "path damaged: {path}"
+        );
+    }
+}

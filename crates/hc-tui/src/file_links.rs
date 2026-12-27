@@ -382,34 +382,148 @@ fn token_bounds_at(line: &str, byte_idx: usize) -> Option<(usize, usize)> {
 }
 
 fn trim_token_wrappers(line: &str, mut start: usize, mut end: usize) -> (usize, usize) {
-    while start < end {
-        let Some(first) = line[start..end].chars().next() else {
-            break;
-        };
-        if matches!(first, '(' | '[' | '{') {
-            start += first.len_utf8();
-        } else {
+    loop {
+        let prev = (start, end);
+        while start < end {
+            let slice = &line[start..end];
+            let Some(last) = slice.chars().next_back() else {
+                break;
+            };
+            let drop = match last {
+                '.' | ':' | '!' | '?' => true,
+                ')' => unmatched_closer(slice, '(', ')'),
+                ']' => unmatched_closer(slice, '[', ']'),
+                '}' => unmatched_closer(slice, '{', '}'),
+                _ => false,
+            };
+            if !drop {
+                break;
+            }
+            end -= last.len_utf8();
+        }
+        if let Some((inner_start, inner_end)) = unwrap_prefixed_bracket(&line[start..end]) {
+            start += inner_start;
+            end = start + (inner_end - inner_start);
+            continue;
+        }
+        if let Some(after_open) = unwrap_unmatched_opener(&line[start..end]) {
+            start += after_open;
+            continue;
+        }
+        while start < end {
+            let Some(first) = line[start..end].chars().next() else {
+                break;
+            };
+            if matches!(first, '(' | '[' | '{') {
+                start += first.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if let Some(after_eq) = unwrap_key_value_prefix(&line[start..end]) {
+            start += after_eq;
+            continue;
+        }
+        if (start, end) == prev {
             break;
         }
-    }
-    while start < end {
-        let slice = &line[start..end];
-        let Some(last) = slice.chars().next_back() else {
-            break;
-        };
-        let drop = match last {
-            '.' | ':' | '!' | '?' => true,
-            ')' => unmatched_closer(slice, '(', ')'),
-            ']' => unmatched_closer(slice, '[', ']'),
-            '}' => unmatched_closer(slice, '{', '}'),
-            _ => false,
-        };
-        if !drop {
-            break;
-        }
-        end -= last.len_utf8();
     }
     (start, end)
+}
+
+fn is_markdown_bracket_prefix(open: char, prefix: &str) -> bool {
+    if open != '(' {
+        return false;
+    }
+    let label = prefix.strip_prefix('!').unwrap_or(prefix);
+    label.starts_with('[') && label.ends_with(']')
+}
+
+/// Unwraps `prefix(inner)`, `prefix[inner]`, `prefix{inner}` (e.g.
+/// `Read(~/a.png)`, `Edit(src/lib.rs:10)`, `[label](~/a.png)`,
+/// `![alt](~/a.png)`) while leaving balanced brackets inside path segments
+/// (e.g. `photos/shot_(1)`, `app/(dashboard)/page.tsx`) untouched.
+fn unwrap_prefixed_bracket(slice: &str) -> Option<(usize, usize)> {
+    let close = slice.chars().next_back()?;
+    let open = match close {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => return None,
+    };
+    let close_pos = slice.len() - close.len_utf8();
+    let mut depth = 0usize;
+    let mut open_pos = None;
+    for (idx, ch) in slice.char_indices().rev() {
+        if ch == close {
+            depth += 1;
+        } else if ch == open {
+            depth -= 1;
+            if depth == 0 {
+                open_pos = Some(idx);
+                break;
+            }
+        }
+    }
+    let open_pos = open_pos?;
+    if open_pos == 0 {
+        return None;
+    }
+    let prefix = &slice[..open_pos];
+    if !prefix.contains('/') || is_markdown_bracket_prefix(open, prefix) {
+        Some((open_pos + open.len_utf8(), close_pos))
+    } else {
+        None
+    }
+}
+
+/// Unwraps an unmatched opener prefix such as `Read(~/a.png` (from
+/// `Read(~/a.png, limit=50)`) or `Bash(./run.sh` (from `Bash(./run.sh --flag)`),
+/// where a delimiter ended the token before its closing bracket.
+fn unwrap_unmatched_opener(slice: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        let mut depth = 0usize;
+        for (idx, ch) in slice.char_indices().rev() {
+            if ch == close {
+                depth += 1;
+            } else if ch == open {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    if idx > 0 {
+                        let prefix = &slice[..idx];
+                        if !prefix.contains('/') || is_markdown_bracket_prefix(open, prefix) {
+                            let after = idx + open.len_utf8();
+                            best = Some(best.map_or(after, |prev| prev.max(after)));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Unwraps `--flag=path` / `key=path` prefixes (e.g. `--config=~/.config/app.toml`,
+/// `file=src/main.rs`) when the prefix before `=` is a bare identifier/flag with
+/// no `/`.
+fn unwrap_key_value_prefix(slice: &str) -> Option<usize> {
+    let eq_pos = slice.find('=')?;
+    if eq_pos == 0 {
+        return None;
+    }
+    let prefix = &slice[..eq_pos];
+    if !prefix.contains('/')
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(eq_pos + 1)
+    } else {
+        None
+    }
 }
 
 fn unmatched_closer(text: &str, open: char, close: char) -> bool {

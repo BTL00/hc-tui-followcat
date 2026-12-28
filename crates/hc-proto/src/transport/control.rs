@@ -96,7 +96,7 @@ fn control_parent() -> PathBuf {
 /// write it — a control socket in such a directory could be taken over.
 #[cfg(unix)]
 fn private_dir(dir: PathBuf) -> Option<PathBuf> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let safe = |meta: &std::fs::Metadata| {
         meta.is_dir()
             && meta.uid() == unsafe { libc::getuid() }
@@ -107,7 +107,11 @@ fn private_dir(dir: PathBuf) -> Option<PathBuf> {
     {
         return None;
     }
-    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
     let meta = std::fs::metadata(&dir).ok()?;
     safe(&meta).then_some(dir)

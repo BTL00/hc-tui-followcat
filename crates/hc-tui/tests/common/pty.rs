@@ -135,8 +135,11 @@ impl Pty {
         }
     }
 
-    /// Keystrokes for the hosted program.
+    /// Keystrokes for the hosted program. Retries transient `EINTR` / `EAGAIN`
+    /// on the nonblocking master descriptor (macOS PTYs can briefly return
+    /// `EAGAIN` during concurrent termios transitions).
     pub fn type_keys(&self, keys: &[u8]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut written = 0;
         while written < keys.len() {
             let n = unsafe {
@@ -146,8 +149,27 @@ impl Pty {
                     keys.len() - written,
                 )
             };
-            assert!(n > 0, "pty write failed");
-            written += n as usize;
+            if n > 0 {
+                written += n as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) && std::time::Instant::now() < deadline
+            {
+                let mut pfd = libc::pollfd {
+                    fd: self.master.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe {
+                    libc::poll(&mut pfd, 1, 20);
+                }
+                continue;
+            }
+            panic!("pty write failed: {err}");
         }
     }
 

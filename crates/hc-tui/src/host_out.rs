@@ -47,15 +47,15 @@ pub enum HostOutEvent {
     Failed(String),
 }
 
-struct ControlItem {
-    bytes: Vec<u8>,
-    arm_reader: bool,
+enum QueuedUnit {
+    Frame(Vec<u8>),
+    Control { bytes: Vec<u8>, arm_reader: bool },
 }
 
 struct QueueState {
-    pending_frame: Option<Vec<u8>>,
+    queue: VecDeque<QueuedUnit>,
     frame_busy: bool,
-    controls: VecDeque<ControlItem>,
+    control_items: usize,
     control_bytes: usize,
     teardown: VecDeque<Vec<u8>>,
     shutdown: Option<Instant>,
@@ -118,9 +118,9 @@ impl HostOut {
         let (events_tx, events_rx) = mpsc::channel(8);
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState {
-                pending_frame: None,
+                queue: VecDeque::new(),
                 frame_busy: false,
-                controls: VecDeque::new(),
+                control_items: 0,
                 control_bytes: 0,
                 teardown: VecDeque::new(),
                 shutdown: None,
@@ -221,7 +221,7 @@ impl HostOutHandle {
                 "host output frame in flight",
             ));
         }
-        state.pending_frame = Some(bytes);
+        state.queue.push_back(QueuedUnit::Frame(bytes));
         state.frame_busy = true;
         drop(state);
         self.shared.wake();
@@ -229,8 +229,9 @@ impl HostOutHandle {
     }
 
     /// Enqueues a host control sequence (OSC 52, bells, mode changes, queries)
-    /// serialized cleanly between complete frames. Returns `WouldBlock` once
-    /// the bounded control queue is full so a wedged host never stalls input.
+    /// serialized in strict FIFO order with complete frames. Returns
+    /// `WouldBlock` once the bounded control queue is full so a wedged host
+    /// never stalls input.
     pub fn try_submit_control(&self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -245,7 +246,7 @@ impl HostOutHandle {
                 "host output writer closed",
             ));
         }
-        if state.controls.len() >= MAX_CONTROL_ITEMS
+        if state.control_items >= MAX_CONTROL_ITEMS
             || state.control_bytes.saturating_add(bytes.len()) > MAX_CONTROL_BYTES
         {
             return Err(io::Error::new(
@@ -253,8 +254,9 @@ impl HostOutHandle {
                 "host control queue full",
             ));
         }
+        state.control_items = state.control_items.saturating_add(1);
         state.control_bytes = state.control_bytes.saturating_add(bytes.len());
-        state.controls.push_back(ControlItem {
+        state.queue.push_back(QueuedUnit::Control {
             bytes: bytes.to_vec(),
             arm_reader: true,
         });
@@ -369,33 +371,53 @@ fn worker_loop(
                 break 'outer;
             }
             if active.is_none() {
-                if let Some(ctrl) = state.controls.pop_front() {
-                    state.control_bytes = state.control_bytes.saturating_sub(ctrl.bytes.len());
-                    if ctrl.arm_reader
-                        && let Ok(slot) = shared.reader_control.lock()
-                        && let Some(rc) = slot.as_ref()
-                    {
-                        rc.written(&ctrl.bytes);
-                    }
-                    active = Some(ActiveWrite {
-                        bytes: ctrl.bytes,
-                        offset: 0,
-                        is_frame: false,
-                    });
-                } else if let Some(frame) = state.pending_frame.take() {
-                    active = Some(ActiveWrite {
-                        bytes: frame,
-                        offset: 0,
-                        is_frame: true,
-                    });
-                } else if let Some(teardown) = state.teardown.pop_front() {
+                if state.shutdown.is_some()
+                    && let Some(teardown) = state.teardown.pop_front()
+                {
                     active = Some(ActiveWrite {
                         bytes: teardown,
                         offset: 0,
                         is_frame: false,
                     });
                 } else if state.shutdown.is_some() {
+                    // During shutdown, drop unstarted regular frames/controls
+                    // once teardown sequences are empty so exit stays bounded.
+                    state.queue.clear();
+                    state.control_items = 0;
+                    state.control_bytes = 0;
+                    state.frame_busy = false;
                     break 'outer;
+                } else if let Some(unit) = state.queue.pop_front() {
+                    match unit {
+                        QueuedUnit::Frame(frame) => {
+                            active = Some(ActiveWrite {
+                                bytes: frame,
+                                offset: 0,
+                                is_frame: true,
+                            });
+                        }
+                        QueuedUnit::Control { bytes, arm_reader } => {
+                            state.control_items = state.control_items.saturating_sub(1);
+                            state.control_bytes = state.control_bytes.saturating_sub(bytes.len());
+                            if arm_reader
+                                && let Ok(slot) = shared.reader_control.lock()
+                                && let Some(rc) = slot.as_ref()
+                            {
+                                rc.written(&bytes);
+                            }
+                            active = Some(ActiveWrite {
+                                bytes,
+                                offset: 0,
+                                is_frame: false,
+                            });
+                        }
+                    }
+                } else if let Some(teardown) = state.teardown.pop_front() {
+                    active = Some(ActiveWrite {
+                        bytes: teardown,
+                        offset: 0,
+                        is_frame: false,
+                    });
                 }
             }
             state.shutdown
@@ -506,7 +528,10 @@ fn worker_loop(
                 let finished = active.take().expect("active write present");
                 if finished.is_frame {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.frame_busy = state.pending_frame.is_some();
+                    state.frame_busy = state
+                        .queue
+                        .iter()
+                        .any(|u| matches!(u, QueuedUnit::Frame(_)));
                     drop(state);
                     let _ = events.try_send(HostOutEvent::FrameDone);
                 }
@@ -517,7 +542,9 @@ fn worker_loop(
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     state.exited = true;
     state.frame_busy = false;
-    state.pending_frame = None;
+    state.queue.clear();
+    state.control_items = 0;
+    state.control_bytes = 0;
     shared.done.notify_all();
 }
 
@@ -528,7 +555,9 @@ fn record_failure(shared: &Shared, events: &mpsc::Sender<HostOutEvent>, error: i
         state.error = Some(msg.clone());
     }
     state.frame_busy = false;
-    state.pending_frame = None;
+    state.queue.clear();
+    state.control_items = 0;
+    state.control_bytes = 0;
     drop(state);
     let _ = events.try_send(HostOutEvent::Failed(msg));
 }

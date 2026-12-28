@@ -438,6 +438,25 @@ impl Pane {
         false
     }
 
+    /// True when the active live pane's pending human-input queue is at least
+    /// half full — signals the event loop to yield and drain `WriterProgress`.
+    pub(crate) fn input_backpressured(&self) -> bool {
+        matches!(&self.state, State::Live(live) if live.spec.role == Role::Active)
+            && (self.pending.len() >= PENDING_MAX_ITEMS / 2
+                || self.pending_bytes >= PENDING_MAX_BYTES / 2)
+    }
+
+    /// True when the active live pane's pending queue is close to its hard
+    /// bound and ready to drain (past first paint), so the event loop should
+    /// briefly prioritize `pane_rx` before admitting more terminal input.
+    pub(crate) fn input_near_full(&self) -> bool {
+        matches!(
+            &self.state,
+            State::Live(live) if live.spec.role == Role::Active && !live.paint_gate.await_paint()
+        ) && (self.pending.len() >= PENDING_MAX_ITEMS * 3 / 4
+            || self.pending_bytes >= PENDING_MAX_BYTES * 3 / 4)
+    }
+
     pub(super) fn push_pending(&mut self, item: Pending) -> bool {
         // Previously held controls are older than this new input event.
         self.push_controls();

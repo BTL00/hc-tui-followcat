@@ -16,6 +16,10 @@ const FAIR_PANE_LIMIT: usize = 8;
 const FAIR_PANE_BUDGET: Duration = Duration::from_millis(1);
 /// Sustained mouse-turn threshold before forcing a fair pane slice + yield.
 const SUSTAINED_MOUSE_TURNS: u8 = 4;
+/// Sustained keyboard/text-turn threshold before forcing a fair pane slice +
+/// yield so unbracketed character-by-character pastes never starve the pane
+/// writer task and overflow `PENDING_MAX_ITEMS`.
+const SUSTAINED_KEY_TURNS: u8 = 16;
 
 /// Summary of one input turn after optional mouse-burst batching.
 pub(super) struct InputBatch {
@@ -38,13 +42,22 @@ pub(super) fn is_batchable_mouse(ev: &UiEvent) -> bool {
     )
 }
 
+pub(super) fn is_sustained_key(ev: &UiEvent) -> bool {
+    matches!(ev, UiEvent::Key(_) | UiEvent::Text(_))
+}
+
 /// Receives the next UI event, giving any boundary event peeked at the end
-/// of the previous mouse batch first priority before awaiting `events`.
+/// of the previous mouse batch and any backpressure-deferred replay events
+/// first priority before awaiting `events`.
 pub(super) async fn recv_event(
     pending: &mut Option<UiEvent>,
+    deferred: &mut std::collections::VecDeque<UiEvent>,
     events: &mut mpsc::Receiver<UiEvent>,
 ) -> Option<UiEvent> {
     if let Some(ev) = pending.take() {
+        return Some(ev);
+    }
+    if let Some(ev) = deferred.pop_front() {
         return Some(ev);
     }
     events.recv().await
@@ -205,11 +218,34 @@ impl App {
             .fold(0, |bits, &up| bits << 1 | u16::from(up))
     }
 
+    /// True when the currently targeted input pane (open popup or focused
+    /// tiled pane) is at least half full in its pending human-input queue.
+    pub(super) fn active_input_backpressured(&self) -> bool {
+        if let Some(popup) = self.popup.as_ref() {
+            popup.pane.input_backpressured()
+        } else {
+            self.pane.input_backpressured()
+        }
+    }
+
+    /// True when the currently targeted live input pane is near its pending
+    /// human-input bound and past first paint, so briefly prioritizing
+    /// `pane_rx` lets `WriterProgress` drain the queue without dropping keys.
+    pub(super) fn active_input_near_full(&self) -> bool {
+        if let Some(popup) = self.popup.as_ref() {
+            popup.pane.input_near_full()
+        } else {
+            self.pane.input_near_full()
+        }
+    }
+
     /// Dispatches `first` and, when it is a stable-pane mouse move/wheel,
     /// drains a bounded burst of consecutive moves/wheels (preserving every
     /// event verbatim and parking any non-batchable boundary event in
-    /// `pending`). After sustained bursts, services a bounded slice of
-    /// queued pane events so attach/writer work never starves.
+    /// `pending`). After sustained mouse or keyboard/text bursts, or whenever
+    /// the active pane's pending input queue is backpressured, services a
+    /// bounded slice of queued pane events and yields so attach/writer work
+    /// never starves.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drain_input_batch(
         &mut self,
@@ -219,9 +255,11 @@ impl App {
         pending: &mut Option<UiEvent>,
         pane_open: &mut bool,
         consecutive_mouse_turns: &mut u8,
+        consecutive_key_turns: &mut u8,
     ) -> InputBatch {
         self.sync_core_drift();
         let batchable = is_batchable_mouse(&first);
+        let key_like = is_sustained_key(&first);
         let focused_before = self.focused.clone();
         let start = Instant::now();
         let mut count = 1usize;
@@ -254,15 +292,24 @@ impl App {
         }
         if batchable {
             *consecutive_mouse_turns = consecutive_mouse_turns.saturating_add(1);
+            *consecutive_key_turns = 0;
+        } else if key_like {
+            *consecutive_key_turns = consecutive_key_turns.saturating_add(1);
+            *consecutive_mouse_turns = 0;
         } else {
             *consecutive_mouse_turns = 0;
+            *consecutive_key_turns = 0;
         }
+        let backpressured = self.active_input_backpressured();
         let sustained = count >= INPUT_BATCH_LIMIT
             || hit_budget
-            || *consecutive_mouse_turns >= SUSTAINED_MOUSE_TURNS;
+            || *consecutive_mouse_turns >= SUSTAINED_MOUSE_TURNS
+            || *consecutive_key_turns >= SUSTAINED_KEY_TURNS
+            || backpressured;
         let mut serviced_pane = false;
         if sustained {
             *consecutive_mouse_turns = 0;
+            *consecutive_key_turns = 0;
             if *pane_open {
                 let (pane_dirty, drained) = self.drain_pane_events_fair(pane_open);
                 dirty |= pane_dirty;
@@ -411,8 +458,12 @@ impl App {
             *need_pane_sync = false;
         }
         if kind.modes() {
-            self.sync_keyboard_report_all();
-            self.sync_pixel_mouse();
+            if self.pending_mode_reassert {
+                self.reassert_host_modes();
+            } else {
+                self.sync_keyboard_report_all();
+                self.sync_pixel_mouse();
+            }
         }
     }
 }

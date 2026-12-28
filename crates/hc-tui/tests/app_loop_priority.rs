@@ -415,3 +415,222 @@ async fn tracked_mouse_burst_skips_redraws_preserves_every_report_and_keeps_pane
         "expected FAIR-DATA-MARKER on screen"
     );
 }
+
+/// Unbracketed character-by-character pastes (e.g. IDE `sendText` delivering
+/// individual key events faster than `OUT_QUEUE + PENDING_MAX_ITEMS`) must
+/// yield fairly to `writer_task` and deliver every byte verbatim in order
+/// without overflowing the bounded pending queue.
+#[tokio::test]
+async fn unbracketed_character_paste_burst_delivers_all_bytes_without_dropping() {
+    use hc_tui::raw_events::{Decoded, events_from_framed_chunks};
+
+    let (sub_tx, subs) = mpsc::channel(4);
+    let (attach_tx, attaches) = mpsc::channel(8);
+    let rpc: OpenRpc = Arc::new(|| Box::pin(std::future::pending()));
+    let watcher = Watcher::with_openers(rpc, loopcore::sub_opens(sub_tx), WatchParams::default());
+    let config = hc_tui::config::Config::default();
+    let shell = hc_tui::chrome::ClientShellConfig::from_config(
+        &config,
+        None,
+        None,
+        std::path::PathBuf::new(),
+    );
+    let probe = Arc::new(Probe::default());
+    let mut app = App::new(
+        watcher,
+        loopcore::attach_opens(attach_tx),
+        config.live_keybinds(),
+        shell,
+        probe.clone(),
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let (ui_tx, mut ui) = mpsc::channel(2048);
+    let (_reply_tx, mut replies) = mpsc::channel(8);
+    let mut run_fut = Box::pin(app.run(&mut terminal, &mut ui, &mut replies));
+
+    let session_task = tokio::spawn(async move {
+        let mut subs = subs;
+        let mut attaches = attaches;
+        loopcore::Session::connect(
+            &mut subs,
+            &mut attaches,
+            2,
+            serde_json::json!({
+                "seq": 1,
+                "terminals": [loopcore::terminal_json("t1", "one", 1)],
+            }),
+        )
+        .await
+    });
+    let mut session = {
+        let mut connected = None;
+        for _ in 0..200 {
+            if session_task.is_finished() {
+                connected = Some(session_task.await.unwrap());
+                break;
+            }
+            settle(&mut run_fut, 1).await;
+        }
+        connected.expect("the session never connected")
+    };
+    let t1_active = session.active_wire("t1");
+    session
+        .send_data(t1_active, b"\x1b[?9001lt1 ready\r\n")
+        .await;
+    settle(&mut run_fut, 4).await;
+
+    // Enqueue 1,024 single-character key events at once — well beyond
+    // OUT_QUEUE(64) + PENDING_MAX_ITEMS(128) = 192.
+    let mut expected = Vec::with_capacity(1024);
+    for i in 0..1024usize {
+        let byte = b'a' + (i % 26) as u8;
+        expected.push(byte);
+        let Decoded::Ui(ev) = events_from_framed_chunks(vec![vec![byte]])
+            .pop()
+            .expect("key event")
+        else {
+            panic!("expected UiEvent");
+        };
+        ui_tx.send(ev).await.unwrap();
+    }
+
+    // Drive the run loop concurrently while collecting bytes from the fake
+    // core so backpressure and writer coalescing run naturally end-to-end.
+    drop(ui_tx);
+    let mut received = Vec::with_capacity(expected.len());
+    let expected_len = expected.len();
+    tokio::join!(
+        async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while received.len() < expected_len {
+                let chunk = tokio::time::timeout_at(deadline, session.next_input(t1_active))
+                    .await
+                    .expect("all 1,024 pasted bytes must reach the core");
+                received.extend_from_slice(&chunk);
+            }
+            drop(session);
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(30), &mut run_fut)
+                .await
+                .expect("closing the input source must end the run")
+                .expect("run must exit cleanly");
+        }
+    );
+
+    assert_eq!(
+        received,
+        expected,
+        "character-by-character paste lost or reordered bytes (got {} of {})",
+        received.len(),
+        expected.len()
+    );
+    drop(run_fut);
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        !screen.contains("bounded queue"),
+        "bounded-queue rejection surfaced during paste burst"
+    );
+}
+
+/// Host resize and focus-in must reassert idempotent input modes (bracketed
+/// paste, focus, scheme reports, line-wrap disable, modifyOtherKeys, mouse,
+/// and Kitty keyboard `=` set-mode once confirmed) without pushing onto the
+/// Kitty keyboard stack or replaying EnterAlternateScreen.
+#[tokio::test]
+async fn host_modes_reassert_safely_on_resize_and_focus_cycles() {
+    let (mut app, _probe) = app();
+    let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sink = writes.clone();
+    app.set_host_control(Box::new(move |bytes| {
+        sink.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }));
+    app.set_host_modify_other_keys(Some("\x1b[>4;2m"));
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let (ui_tx, mut ui) = mpsc::channel(16);
+    let (reply_tx, mut replies) = mpsc::channel(16);
+    let mut run_fut = Box::pin(app.run(&mut terminal, &mut ui, &mut replies));
+    settle(&mut run_fut, 2).await;
+
+    // Confirm Kitty keyboard capability via probe replies (flags=7 + DA1).
+    reply_tx.send(HostReply::KeyboardFlags(7)).await.unwrap();
+    reply_tx
+        .send(HostReply::PrimaryDeviceAttributes)
+        .await
+        .unwrap();
+    settle(&mut run_fut, 2).await;
+    writes.lock().unwrap().clear();
+
+    // Trigger a resize, then focus-out and focus-in.
+    ui_tx
+        .send(UiEvent::Resize {
+            cols: 100,
+            rows: 30,
+        })
+        .await
+        .unwrap();
+    settle(&mut run_fut, 2).await;
+    ui_tx.send(UiEvent::Focus(false)).await.unwrap();
+    ui_tx.send(UiEvent::Focus(true)).await.unwrap();
+    settle(&mut run_fut, 2).await;
+
+    let captured = writes.lock().unwrap().clone();
+    let reasserts: Vec<String> = captured
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .filter(|s| s.contains("\x1b[?2004h"))
+        .collect();
+    assert_eq!(
+        reasserts.len(),
+        2,
+        "expected one reassert for resize and one for focus-in: {captured:?}"
+    );
+    for seq in &reasserts {
+        assert!(
+            seq.contains("\x1b[?1004h"),
+            "missing focus reporting: {seq:?}"
+        );
+        assert!(
+            seq.contains("\x1b[?2031h"),
+            "missing scheme reporting: {seq:?}"
+        );
+        assert!(
+            seq.contains("\x1b[?7l"),
+            "missing disable line wrap: {seq:?}"
+        );
+        assert!(
+            seq.contains("\x1b[=7;1u"),
+            "expected Kitty set flags: {seq:?}"
+        );
+        assert!(
+            seq.contains("\x1b[>4;2m"),
+            "missing modifyOtherKeys: {seq:?}"
+        );
+        assert!(
+            seq.contains("\x1b[?1003h"),
+            "missing mouse capture: {seq:?}"
+        );
+        assert!(
+            !seq.contains("\x1b[>7u") && !seq.contains("\x1b[>31u"),
+            "must never push onto Kitty keyboard stack: {seq:?}"
+        );
+        assert!(
+            !seq.contains("\x1b[?1049h"),
+            "must never replay EnterAlternateScreen: {seq:?}"
+        );
+    }
+
+    drop(ui_tx);
+    assert!(
+        matches!(poll_once(&mut run_fut), Poll::Ready(Ok(()))),
+        "closing input must end run"
+    );
+}

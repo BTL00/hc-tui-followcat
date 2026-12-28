@@ -223,6 +223,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
             .map_err(|e| format!("input reader: {e}"))?;
     app.set_host_facts(crate::host::unprobed_facts());
     app.set_host_erase_byte(guard.erase_byte());
+    app.set_host_modify_other_keys(guard.modify_other_keys());
     // Host-mode control writes (keyboard pop/push) go through the real
     // stdout; the default sink is inert for tests.
     let input_control = reader.host_control();

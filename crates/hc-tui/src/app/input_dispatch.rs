@@ -32,6 +32,7 @@ impl App {
                 // "confirmation visible" never confirms a deletion.
                 self.worktree_hits = Default::default();
                 self.popup_resize();
+                self.pending_mode_reassert = true;
                 if let Some(geometry) = crate::mouse_geometry::HostGeometry::current() {
                     let pitch = (
                         geometry.width_px / u32::from(geometry.cols),
@@ -46,9 +47,17 @@ impl App {
                 }
             }
             UiEvent::Focus(focused) => {
+                let was_focused = self.outer_focused;
                 self.outer_focused = Some(focused);
                 if focused {
                     let _ = (self.host_control)(crate::host::SCHEME_QUERY.as_bytes());
+                    let cooled_down = self.last_mode_reassert.is_none_or(|at| {
+                        Instant::now().saturating_duration_since(at)
+                            >= std::time::Duration::from_millis(250)
+                    });
+                    if was_focused != Some(true) || cooled_down {
+                        self.pending_mode_reassert = true;
+                    }
                     self.mark_active_seen();
                 } else {
                     // The release may go to another window.
@@ -187,32 +196,72 @@ impl App {
         (self.host_reports_key_releases || !text.is_ascii()).then(|| text.clone())
     }
 
-    /// `shell_runtime.rs::sync_client_shell_keyboard_report_all`: the
-    /// host push escalates to report-all while the pane negotiates it
-    /// or a binding mode is active — pop + push, same base flags.
-    pub(super) fn sync_keyboard_report_all(&mut self) {
+    fn desired_keyboard_report_all(&mut self) -> bool {
         const REPORT_ALL: u8 = 0b0000_1000;
         let pane_wants = self
             .pane
             .vt()
             .and_then(|vt| vt.kitty_flags().ok())
             .is_some_and(|f| f & REPORT_ALL != 0);
-        let desired = pane_wants || self.mode == Mode::Navigate || self.prefix.armed();
+        pane_wants || self.mode == Mode::Navigate || self.prefix.armed()
+    }
+
+    /// `shell_runtime.rs::sync_client_shell_keyboard_report_all`: escalates
+    /// Kitty keyboard flags to report-all while the pane negotiates it or a
+    /// binding mode is active. Uses `CSI =<flags>;1u` on confirmed Kitty hosts
+    /// so the startup stack depth stays balanced at 1.
+    pub(super) fn sync_keyboard_report_all(&mut self) {
+        let desired = self.desired_keyboard_report_all();
         if desired == self.host_reports_all_keys {
             return;
         }
-        let mut sequence = b"\x1b[<u".to_vec(); // pop
-        sequence.extend_from_slice(if desired {
-            // base 1|2|4 + REPORT_ALL_KEYS (8) + ASSOCIATED_TEXT
-            // (16) = 31: `terminal_modes.rs`.
-            b"\x1b[>31u".as_slice()
+        let sequence: &[u8] = if self.host_reports_key_releases {
+            if desired {
+                b"\x1b[=31;1u"
+            } else {
+                b"\x1b[=7;1u"
+            }
+        } else if desired {
+            b"\x1b[<u\x1b[>31u"
         } else {
-            // `ime_compatible_keyboard_enhancement_flags` = 7.
-            b"\x1b[>7u".as_slice()
-        });
-        if (self.host_control)(&sequence).is_ok() {
+            b"\x1b[<u\x1b[>7u"
+        };
+        if (self.host_control)(sequence).is_ok() {
             self.host_reports_all_keys = desired;
         }
+    }
+
+    /// Re-emits idempotent host input modes (bracketed paste, focus, scheme
+    /// reports, disabled wrap, mouse reporting, modifyOtherKeys, and Kitty
+    /// keyboard set-mode) after a resize or focus-in so terminals rebuilt by a
+    /// web/mux host recover input handling even when cached booleans match.
+    pub(super) fn reassert_host_modes(&mut self) {
+        self.pending_mode_reassert = false;
+        let (mouse_enabled, pixel_mouse) = self.desired_host_mouse();
+        let report_all = self.desired_keyboard_report_all();
+        let Ok(sequence) = crate::terminal_modes::reassert_host_modes_sequence(
+            mouse_enabled,
+            pixel_mouse,
+            self.host_reports_key_releases,
+            report_all,
+            self.host_modify_other_keys,
+        ) else {
+            return;
+        };
+        if (self.host_control)(&sequence).is_ok() {
+            self.host_mouse_capture_active = mouse_enabled;
+            self.host_pixel_mouse_active = pixel_mouse;
+            if self.host_reports_key_releases {
+                self.host_reports_all_keys = report_all;
+            }
+            self.last_mode_reassert = Some(Instant::now());
+        }
+    }
+
+    /// Records the startup `modifyOtherKeys` sequence selected by `TermGuard`
+    /// so mode reassertion replays only what the host was configured for.
+    pub fn set_host_modify_other_keys(&mut self, seq: Option<&'static str>) {
+        self.host_modify_other_keys = seq;
     }
 
     /// Injects the host-mode control sink (keyboard pop/push bytes).

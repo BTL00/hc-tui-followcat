@@ -440,6 +440,9 @@ pub struct App {
     /// `true` while the held trigger is being replayed through `on_input`
     /// after a miss — the replay must not start another read.
     image_read_replay: bool,
+    /// Overflow of replayed input (e.g. a long paste held behind an image
+    /// read) drained through the main loop's fairness/backpressure path.
+    deferred_replay: std::collections::VecDeque<UiEvent>,
     /// Last frame's clickable rects.
     pub(crate) hit_map: ShellHitMap,
     /// OSC 8 hyperlinks composed during the latest `draw`, handed to the
@@ -460,6 +463,13 @@ pub struct App {
     /// The host's cooked VERASE is `^H` — a raw 0x08 is its Backspace
     /// key (`host_erase_is_ctrl_h`, #3244).
     host_erase_is_ctrl_h: bool,
+    /// Startup modifyOtherKeys sequence selected by `TermGuard`, if any.
+    host_modify_other_keys: Option<&'static str>,
+    /// Coalesced flag to reassert host input modes on the next mode sync
+    /// after a host resize or focus-in (recovers rebuilt host terminals).
+    pending_mode_reassert: bool,
+    /// Last time host input modes were reasserted (guards against focus loops).
+    last_mode_reassert: Option<Instant>,
     /// Capability-probe state — the reference's
     /// `HostKeyboardProbeResponses`: flags are only accepted until
     /// primary DA proves the query pipeline works.

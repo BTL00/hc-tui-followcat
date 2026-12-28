@@ -184,8 +184,28 @@ impl App {
         let mut need_pane_sync = true;
         let mut pending_event: Option<UiEvent> = None;
         let mut consecutive_mouse_turns: u8 = 0;
+        let mut consecutive_key_turns: u8 = 0;
+        let mut backpressure_deadline: Option<Instant> = None;
         while !self.quitting {
-            let wake = self.wake_deadline();
+            let now = Instant::now();
+            // Bounded admission control: when the active pane's pending human
+            // input queue is near full, briefly prioritize `pane_rx` so
+            // `WriterProgress` drains the queue without losing characters,
+            // while bounding the wait to 50 ms so UI shortcuts and detach stay
+            // responsive even if the remote wire stalls completely.
+            let pause_events = if pane_open && self.active_input_near_full() {
+                let deadline = *backpressure_deadline
+                    .get_or_insert_with(|| now + std::time::Duration::from_millis(50));
+                now < deadline
+            } else {
+                backpressure_deadline = None;
+                false
+            };
+            let base_wake = self.wake_deadline();
+            let wake = match (base_wake, backpressure_deadline.filter(|_| pause_events)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.probe
                 .wakeups
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -217,15 +237,17 @@ impl App {
                         }
                     }
                 },
-                ev = wake::recv_event(&mut pending_event, events) => match ev {
+                ev = wake::recv_event(&mut pending_event, &mut self.deferred_replay, events), if !pause_events => match ev {
                     Some(ev) => {
+                        backpressure_deadline = None;
                         let batch = self.drain_input_batch(
                             ev,
-                            wake,
+                            base_wake,
                             events,
                             &mut pending_event,
                             &mut pane_open,
                             &mut consecutive_mouse_turns,
+                            &mut consecutive_key_turns,
                         );
                         dirty |= batch.dirty;
                         serviced_pane = batch.serviced_pane;
@@ -314,14 +336,19 @@ impl App {
                     Some(first) => {
                         dirty |= self.drain_pane_events(
                             first,
-                            wake,
+                            base_wake,
                             events,
                             &pending_event,
                             &mut pane_open,
                         );
+                        backpressure_deadline = None;
+                        yield_after = self.active_input_backpressured();
                         kind = WakeKind::Pane;
                     }
-                    None => pane_open = false,
+                    None => {
+                        pane_open = false;
+                        backpressure_deadline = None;
+                    }
                 },
                 done = self.image_read_done_rx.recv(), if image_read_done_open => match done {
                     Some(first) => {
@@ -356,8 +383,9 @@ impl App {
             }
             if !matches!(kind, WakeKind::Input) {
                 consecutive_mouse_turns = 0;
+                consecutive_key_turns = 0;
             }
-            self.housekeeping(kind, wake, dirty, serviced_pane);
+            self.housekeeping(kind, base_wake, dirty, serviced_pane);
             self.maybe_draw(term, Instant::now())?;
             self.post_draw_sync(kind, &mut need_pane_sync);
             self.probe.dirty_marks[kind as usize].fetch_add(

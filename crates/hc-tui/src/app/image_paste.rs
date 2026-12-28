@@ -296,10 +296,16 @@ impl App {
             self.image_read_replay = false;
         }
         // Held input replays in order — unless a replayed gesture just
-        // started the next read, in which case it queues behind that.
+        // started the next read (queue behind that) or the active pane's
+        // pending input queue is backpressured (defer to the main loop so
+        // `writer_task` drains instead of overflowing `PENDING_MAX_ITEMS`).
+        let mut deferring = false;
         for ev in held {
             if let Some(read) = self.image_read.as_mut() {
                 read.held.push_back(ev);
+            } else if deferring || self.active_input_backpressured() {
+                deferring = true;
+                self.deferred_replay.push_back(ev);
             } else {
                 self.on_input(ev, self.area.0);
             }

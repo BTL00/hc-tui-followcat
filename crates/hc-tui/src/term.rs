@@ -123,6 +123,11 @@ impl TermGuard {
     pub fn erase_byte(&self) -> Option<u8> {
         self.erase
     }
+
+    /// The startup modifyOtherKeys sequence selected for this host, if any.
+    pub fn modify_other_keys(&self) -> Option<&'static str> {
+        self.modify_other_keys
+    }
 }
 
 /// The host terminal's VERASE — must read the termios before raw

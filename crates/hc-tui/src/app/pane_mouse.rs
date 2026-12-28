@@ -24,14 +24,14 @@ impl MouseOutcome {
 }
 
 impl App {
-    pub(super) fn sync_pixel_mouse(&mut self) {
+    pub(super) fn desired_host_mouse(&mut self) -> (bool, bool) {
         let focused_bypassed = self
             .focused_tiled_pane_id()
             .is_some_and(|id| self.pane_mouse_tracking_bypassed(id));
         let child_capture =
             !focused_bypassed && self.pane.vt().is_some_and(|vt| vt.mouse_tracking());
         let enabled = self.shell.mouse_capture || child_capture;
-        let desired = self.host_sgr_pixel_mouse == Some(true)
+        let pixels = self.host_sgr_pixel_mouse == Some(true)
             && self.host_facts.cell_px.is_some()
             && enabled
             && !focused_bypassed
@@ -39,6 +39,11 @@ impl App {
                 .pane
                 .vt()
                 .is_some_and(|vt| vt.mode(1016).unwrap_or(false));
+        (enabled, pixels)
+    }
+
+    pub(super) fn sync_pixel_mouse(&mut self) {
+        let (enabled, desired) = self.desired_host_mouse();
         if (desired != self.host_pixel_mouse_active || enabled != self.host_mouse_capture_active)
             && let Ok(sequence) = crate::terminal_modes::mouse_capture_sequence(enabled, desired)
             && (self.host_control)(&sequence).is_ok()

@@ -6,6 +6,23 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.62 — 2026-12-28
+
+### Added
+
+- Support `herdr-core` `0.1.23` Herdr Network management in the Machines popup (`Ctrl+B m`) when the connected core advertises the `network` feature: displays `network.status` summary and selected peer details (`net`, admin, inbound/outbound permissions, expiration, and `ssh shadows net:…`), adds `b` to block/unblock peers (`machine.block`), and exposes `L` (`hc network login`), `I` (`hc network invite`), and `S` (`hc network status`) actions in the Machines popup and Local context menu (hidden on older cores).
+- Support `machine.rm --ssh` (`ssh_only: true`) when removing a shadowed SSH machine entry that still has an underlying Herdr Network peer, keeping network access intact.
+- Display `ended_by` attribution on finished/lost pane banners (`finished (<ended_by>)` / `lost (<ended_by>)`) and keep `ended_by` synchronized from live `finished`/`lost` terminal events.
+
+### Changed
+
+- Synced `hc-proto` feature/method constants (`ended_by`, `network`, `network_stream_v1`, `machine.block`, `machine.access`, `network.status`), compatibility docs, and the OpenRPC test schema fixture with `herdr-core` `0.1.23`.
+
+### Fixed
+
+- Backported Ghostty's Kitty graphics upload size-limit guard (`kitty-upload.patch`) to `hc-vt` (applied directly in `build.rs` without requiring `git` on `PATH`), dropping unfinished chunked image uploads and overflowing animation frames as soon as they exceed the image storage limit.
+- Created Unix SSH control-socket directories atomically with mode `0700` (`DirBuilderExt::mode`), avoiding a race where concurrent remote streams under permissive umasks could briefly observe a group-writable directory and skip `ControlPath` multiplexing.
+
 ## 0.1.61 — 2026-12-28
 
 ### Added

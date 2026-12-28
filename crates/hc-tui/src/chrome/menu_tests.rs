@@ -176,23 +176,115 @@ fn machine_items_are_the_hc_tui_extension() {
         name: None,
         connected: true,
         can_log_in: true,
+        network: false,
+        shadows_network: false,
+        blocked: false,
+        network_capable: false,
+        network_joined: false,
     });
     assert_eq!(labels(&local), ["New workspace", "Add machine"]);
+    let local_net = menu(ContextMenuTarget::Machine {
+        name: None,
+        connected: true,
+        can_log_in: true,
+        network: false,
+        shadows_network: false,
+        blocked: false,
+        network_capable: true,
+        network_joined: false,
+    });
+    assert_eq!(
+        labels(&local_net),
+        [
+            "New workspace",
+            "Add machine",
+            "Network login",
+            "Network status"
+        ]
+    );
+    let local_joined = menu(ContextMenuTarget::Machine {
+        name: None,
+        connected: true,
+        can_log_in: true,
+        network: false,
+        shadows_network: false,
+        blocked: false,
+        network_capable: true,
+        network_joined: true,
+    });
+    assert_eq!(
+        labels(&local_joined),
+        [
+            "New workspace",
+            "Add machine",
+            "Network invite",
+            "Network status"
+        ]
+    );
     let connected = menu(ContextMenuTarget::Machine {
         name: Some("host-a".into()),
         connected: true,
         can_log_in: true,
+        network: false,
+        shadows_network: false,
+        blocked: false,
+        network_capable: false,
+        network_joined: false,
     });
     assert_eq!(
         labels(&connected),
         ["New workspace", "Rename machine", "Remove machine"]
     );
+    let shadowing = menu(ContextMenuTarget::Machine {
+        name: Some("host-a".into()),
+        connected: true,
+        can_log_in: false,
+        network: false,
+        shadows_network: true,
+        blocked: false,
+        network_capable: true,
+        network_joined: true,
+    });
+    assert_eq!(
+        labels(&shadowing),
+        ["New workspace", "Rename machine", "Remove SSH entry"]
+    );
+    let net_peer = menu(ContextMenuTarget::Machine {
+        name: Some("peer-a".into()),
+        connected: true,
+        can_log_in: false,
+        network: true,
+        shadows_network: false,
+        blocked: false,
+        network_capable: true,
+        network_joined: true,
+    });
+    assert_eq!(
+        labels(&net_peer),
+        ["New workspace", "Block device", "Revoke device"]
+    );
+    let net_blocked = menu(ContextMenuTarget::Machine {
+        name: Some("peer-a".into()),
+        connected: false,
+        can_log_in: false,
+        network: true,
+        shadows_network: false,
+        blocked: true,
+        network_capable: true,
+        network_joined: true,
+    });
+    assert_eq!(labels(&net_blocked), ["Unblock device", "Revoke device"]);
     // A disconnected machine offers Connect and Log in, and cannot create
     // a workspace.
     let offline = menu(ContextMenuTarget::Machine {
         name: Some("host-a".into()),
         connected: false,
         can_log_in: true,
+        network: false,
+        shadows_network: false,
+        blocked: false,
+        network_capable: false,
+        network_joined: false,
     });
     assert_eq!(
         labels(&offline),

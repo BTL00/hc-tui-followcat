@@ -195,3 +195,39 @@ fn a_program_cannot_make_the_client_read_files() {
     assert!(vt.kitty_image(8).is_none());
     assert!(vt.kitty_placements().unwrap().is_empty());
 }
+
+fn overflow_kitty_upload(vt: &mut Vt, action: char) {
+    // 65,536 base64 chars decode to 49,152 bytes; 1,365 chunks stay under
+    // hc-vt's 64 MiB image storage limit and the next chunk crosses it.
+    let chunk = apc(&format!("a={action},m=1"), &"A".repeat(65_536));
+    for _ in 0..(64 * 1024 * 1024) / 49_152 {
+        vt.feed(&chunk);
+    }
+    assert!(vt.take_replies().unwrap().is_empty());
+    vt.feed(&chunk);
+    assert_eq!(
+        vt.take_replies().unwrap(),
+        b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\"
+    );
+}
+
+#[test]
+fn unfinished_kitty_upload_stops_at_the_image_storage_limit() {
+    let mut vt = graphics_vt();
+    vt.feed(&apc("a=T,i=7,f=32,s=4096,v=4097,m=1", "AAAA"));
+    overflow_kitty_upload(&mut vt, 't');
+    vt.feed(&apc("a=T,i=8,f=24,s=1,v=1", "AAAA"));
+    assert_eq!(vt.take_replies().unwrap(), b"\x1b_Gi=8;OK\x1b\\");
+    assert!(vt.kitty_image_info(8).is_some());
+}
+
+#[test]
+fn overflowing_kitty_frame_preserves_the_original_image() {
+    let mut vt = graphics_vt();
+    vt.feed(&apc("a=t,i=7,f=24,s=1,v=1", "AAAA"));
+    assert_eq!(vt.take_replies().unwrap(), b"\x1b_Gi=7;OK\x1b\\");
+    vt.feed(&apc("a=f,i=7,f=24,s=1,v=1,m=1", "AAAA"));
+    overflow_kitty_upload(&mut vt, 'f');
+    vt.feed(&apc("a=p,i=7", ""));
+    assert_eq!(vt.take_replies().unwrap(), b"\x1b_Gi=7;OK\x1b\\");
+}

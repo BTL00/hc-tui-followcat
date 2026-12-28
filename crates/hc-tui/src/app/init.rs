@@ -184,6 +184,7 @@ impl App {
             menu: None,
             global_menu: None,
             machines: None,
+            network_status: None,
             machine_login: None,
             right_click_panes: Default::default(),
             mouse_tracking_bypassed_panes: Default::default(),

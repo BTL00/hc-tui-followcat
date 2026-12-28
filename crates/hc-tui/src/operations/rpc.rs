@@ -141,6 +141,7 @@ pub(super) async fn run(
         Action::Machine(MachineOp::Connect { .. }) => "machine.connect",
         Action::Machine(MachineOp::Rename { .. }) => "machine.rename",
         Action::Machine(MachineOp::Remove { .. }) => "machine.rm",
+        Action::Machine(MachineOp::Block { .. }) => "machine.block",
         _ => "",
     };
     let required: &[&str] = match &request.action {
@@ -160,6 +161,7 @@ pub(super) async fn run(
         | Action::MoveSpaces(_)
         | Action::Forget { .. } => &["doc.get", "doc.set"],
         Action::Machine(_) => &[machine_method],
+        Action::NetworkStatus => &[hc_proto::method::NETWORK_STATUS],
         Action::SendLine { .. } => &["terminal.get", "terminal.send"],
         Action::Interrupt { .. } => &["terminal.get", "terminal.interrupt"],
         Action::Keep { .. } => &["terminal.get", "terminal.keep"],

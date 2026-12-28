@@ -5,13 +5,13 @@ hc-tui runs on official `hc` (herdr-core) and on the followcat fork. Capabilitie
 blank or uses a fallback. It doesn't cause an error or a retry loop.
 
 The fork's own contract with its clients — every fact below and how to detect it — is
-[docs/fork-features.md](https://github.com/followcat/herdr-core/blob/v0.1.22-followcat.1/docs/fork-features.md).
+[docs/fork-features.md](https://github.com/followcat/herdr-core/blob/followcat/docs/fork-features.md).
 A version suffix is never a capability check: `hello.result.features` and field presence decide.
 
 ## Versions
 
-- **Built and tested against:** official `hc` 0.1.23 (`d21484342a1431b018f41e753b328ad049983649`), the pin
-  in [integration](integration.md), and the fork `0.1.22-followcat.1`.
+- **Built and tested against:** official `hc` 0.1.23+ (`d8bfa75a`), the pin
+  in [integration](integration.md), and the fork `0.1.23-followcat.1`.
 - **Older official cores:** supported. Anything from 0.1.18 on works; a member or method a core does not know is
   simply absent and its feature stays off. Two examples: `events.subscribe`'s `docs` (0.1.21) is ignored by older
   cores, and `terminal.list`'s `machines` (always present from 0.1.21, omitted when empty before) reads the same
@@ -26,12 +26,13 @@ A version suffix is never a capability check: `hello.result.features` and field 
 | `quiet_human_release`: attach flag | advertised | absent | The flag isn't sent. |
 | Agent status read from the screen | present | absent | Agents show a status only if they report OSC 7501. |
 | `automatic_input`, `resize_notifications`: attach results | may be absent | present | Accepted. Unknown result fields are ignored. |
-| `size_control`: ordered `SIZE_CONTROL` (kind 7, core -> viewer), `FACTS.size`, and core-owned mode 2048 geometry | absent | post-0.1.23 | Negotiated via `hello.features` (`size_control`) and `terminal.attach`. When confirmed, `SIZE_CONTROL` drives authoritative grid and leadership state (including same-size handoffs), passive layout changes report preferred size via `FACTS.size` without claiming control, ordinary resizes apply in place without replacement paints, and locally generated mode 2048 (`CSI 48;...t`) replies are suppressed. Older official cores and the fork fall back to the existing `resize_notifications`/inventory path, and fork `quiet_human_release` (kind 7, viewer -> core) coexists without conflict. |
+| `size_control`: ordered `SIZE_CONTROL` (kind 7, core -> viewer), `FACTS.size`, and core-owned mode 2048 geometry | advertised (from `0.1.23-followcat.1`) | post-0.1.23 | Negotiated via `hello.features` (`size_control`) and `terminal.attach`. When confirmed, `SIZE_CONTROL` drives authoritative grid and leadership state (including same-size handoffs), passive layout changes report preferred size via `FACTS.size` without claiming control, ordinary resizes apply in place without replacement paints, and locally generated mode 2048 (`CSI 48;...t`) replies are suppressed. Older cores fall back to the existing `resize_notifications`/inventory path, and fork `quiet_human_release` (kind 7, viewer -> core) coexists without conflict. |
+| `ended_by`: who ended a terminal | advertised | absent | Live `finished`/`lost` events and snapshots preserve `ended_by` in `Terminal.extra`; hc-tui auto-reaps `die_with_parent` exits and displays `ended_by` attribution on finished/gone panes when present. |
 | `automatic_input`: answers to image commands | may be absent | present | The VT's answer to a kitty graphics command goes out as `AUTOMATIC_INPUT`. Without it the answer is dropped, so it is never typed into the program; other terminal answers still go out as ordinary input. |
 | `put_chunks`: `terminal.put_begin`/`put_chunk`/`put_finish` | advertised | absent until 0.1.21 | The image paste sends one `terminal.put`. |
 | `events.subscribe` `docs` (named documents) | n/a | 0.1.21 and later | Not named: hc-tui reads every terminal, and naming documents alone silences terminal events (and returns empty terminal snapshots from 0.1.22). |
 | `terminal.list`'s `machines` | n/a | 0.1.21 always sends it | An empty list means no machines; older cores omit it, which reads the same. |
-| Peer-to-peer `network` machines, `blocked` / `inbound_only` / `needs_update` states, and `--hidden` (`temporary`) | absent | post-0.1.23 | Optional `MachineView` fields default cleanly on older cores. Down `network` machines trigger `machine.connect` instead of SSH `hc machine login`; `blocked`, `inbound_only`, and `needs_update` machines render their state badges without login/connect Enter actions; `--hidden` (`temporary: true`) machines stay hidden from the sidebar, machines popup, and pickers unless a terminal on that machine is explicitly focused. |
+| Peer-to-peer `network` machines, `network.status`, `machine.block`, `machine.rm --ssh`, `blocked` / `inbound_only` / `needs_update` states, and `--hidden` (`temporary`) | advertised (from `0.1.23-followcat.1`) | post-0.1.23 | Optional `MachineView` fields and `network.status` degrade cleanly on older cores. Down `network` machines trigger `machine.connect` instead of SSH `hc machine login`; `blocked`, `inbound_only`, and `needs_update` machines render their state badges without login/connect Enter actions; `shadows_network` entries pass `ssh_only: true` on remove to avoid name-collision errors; `--hidden` (`temporary: true`) machines stay hidden unless focused; and when `network.status`/`machine.block` are offered, the Machines popup and context menu display network status, peer access/expiry details, and block/unblock or interactive network login/invite actions. |
 | Rootless `blocked` child status records | n/a | post-0.1.23 | When `status` is absent and a child record reports `blocked`, hc-tui surfaces `Blocked` and forwards `status_ms` for elapsed-age display. |
 | `terminal.send` error kind `cancelled` | n/a | 0.1.21 and later | Older cores never send it; when it arrives the send is reported as refused, nothing was typed. |
 | `restore_screen`, `restart_environment` | n/a | 0.1.21 (config, capability) | Not used: hc-tui keeps its own lost-terminal placeholder and offers no core restart. |

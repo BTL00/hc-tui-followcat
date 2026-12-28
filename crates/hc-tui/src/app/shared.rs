@@ -107,6 +107,15 @@ impl App {
                 if self.view.core.as_ref().is_some_and(|c| c.id == core) =>
             {
                 self.watcher.refresh_machines();
+                if self.machines.is_some() && self.supports_network() {
+                    self.request_network_status();
+                }
+            }
+            Some(Ok(Outcome::NetworkStatus { core, status }))
+                if self.view.core.as_ref().is_some_and(|c| c.id == core) =>
+            {
+                self.network_status = Some((core, *status));
+                self.sched.mark_dirty(Instant::now());
             }
             Some(Ok(Outcome::WorktreePrepared {
                 core,

@@ -118,6 +118,27 @@ fn only_a_finished_exited_terminal_is_eligible() {
         .extra
         .insert("ended_by".into(), json!({"by": "terminal.kill"}));
     assert!(!should_reap_exited(&manual_kill, now));
+
+    // Live `finished` event through Inventory::apply propagates `ended_by`.
+    let mut inv = hc_proto::inventory::Inventory::unfiltered();
+    let mut live_child = exited("t2", 0);
+    live_child.state = "live".into();
+    live_child.reason = None;
+    inv.replace(1, vec![live_child]);
+    inv.apply(&hc_proto::events::EventParams {
+        seq: 2,
+        kind: "finished".into(),
+        terminal: Some("t2".into()),
+        machine: None,
+        data: json!({
+            "reason": "killed",
+            "exit_code": null,
+            "signal": 15,
+            "finished_ms": 5000,
+            "ended_by": {"by": "die_with_parent", "parent": "t0"}
+        }),
+    });
+    assert!(should_reap_exited(inv.get("t2").unwrap(), now));
 }
 
 #[test]

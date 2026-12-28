@@ -99,3 +99,76 @@ pub struct MachineListResult {
     /// Every machine this core has added, connected or not.
     pub machines: Vec<MachineView>,
 }
+
+/// One member in `network.status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkMemberView {
+    pub key: String,
+    pub fingerprint: String,
+    pub name: String,
+    #[serde(default)]
+    pub core_id: Option<String>,
+    pub admin: bool,
+    pub is_self: bool,
+    pub blocked: bool,
+    pub inbound: String,
+    pub outbound: String,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// One locally blocked member in `network.status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkBlockedMember {
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// One network device shadowed by a local SSH machine in `network.status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkShadowedMember {
+    pub member: String,
+    pub machine: String,
+}
+
+/// The `network.status` result: Herdr Network membership, relays, sync state,
+/// members, and local blocks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkStatusResult {
+    pub joined: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub cloud_url: Option<String>,
+    #[serde(default)]
+    pub network_id: Option<String>,
+    #[serde(default)]
+    pub rev: Option<u64>,
+    #[serde(default)]
+    pub own_name: Option<String>,
+    #[serde(default)]
+    pub own_key: Option<String>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub relays: Vec<String>,
+    #[serde(default)]
+    pub relay_state: Option<String>,
+    #[serde(default)]
+    pub ticket_exp: Option<u64>,
+    #[serde(default)]
+    pub sync_state: Option<String>,
+    #[serde(default)]
+    pub sync_error: Option<String>,
+    #[serde(default)]
+    pub equivocated: bool,
+    #[serde(default)]
+    pub members: Vec<NetworkMemberView>,
+    #[serde(default)]
+    pub blocked: Vec<NetworkBlockedMember>,
+    #[serde(default)]
+    pub shadowed: Vec<NetworkShadowedMember>,
+}

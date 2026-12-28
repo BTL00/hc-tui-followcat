@@ -287,7 +287,9 @@ pub struct App {
     global_menu: Option<crate::chrome::global_menu::GlobalMenu>,
     /// The machines popup (hc-tui only).
     machines: Option<machines::MachinesPopup>,
-    /// The `hc machine login` popup terminal (hc-tui only).
+    /// Last `network.status` fetched for the current core id (hc-tui only).
+    network_status: Option<(String, hc_proto::machine::NetworkStatusResult)>,
+    /// The `hc machine login` (or `hc network ...`) popup terminal (hc-tui only).
     machine_login: Option<machines::Login>,
     /// Panes whose bare right-click goes to the program instead of the
     /// context menu — the per-pane `right_click_passthrough` toggle.

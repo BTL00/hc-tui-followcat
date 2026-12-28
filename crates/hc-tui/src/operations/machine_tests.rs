@@ -4,7 +4,7 @@ use crate::testcore;
 use serde_json::json;
 
 async fn machine_call(method: &'static str, op: MachineOp, expected: serde_json::Value) {
-    let expects_connected = matches!(op, MachineOp::Connect { .. });
+    let expects_connected = matches!(op, MachineOp::Connect { .. } | MachineOp::Block { .. });
     let (mut store, mut core) = store();
     let server = tokio::spawn(async move {
         hello(&mut core, &[method]).await;
@@ -72,8 +72,86 @@ async fn machine_remove_dispatches_machine_rm_with_the_name() {
         "machine.rm",
         MachineOp::Remove {
             machine: "host-b".into(),
+            ssh_only: false,
         },
         json!({"machine": "host-b"}),
     )
     .await;
+}
+
+#[tokio::test]
+async fn machine_remove_ssh_only_passes_flag() {
+    machine_call(
+        "machine.rm",
+        MachineOp::Remove {
+            machine: "host-b".into(),
+            ssh_only: true,
+        },
+        json!({"machine": "host-b", "ssh_only": true}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn machine_block_and_unblock_dispatch_machine_block() {
+    machine_call(
+        "machine.block",
+        MachineOp::Block {
+            machine: "peer-1".into(),
+            off: false,
+        },
+        json!({"machine": "peer-1"}),
+    )
+    .await;
+    machine_call(
+        "machine.block",
+        MachineOp::Block {
+            machine: "peer-1".into(),
+            off: true,
+        },
+        json!({"machine": "peer-1", "off": true}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn network_status_action_decodes_result() {
+    let (mut store, mut core) = store();
+    let server = tokio::spawn(async move {
+        hello(&mut core, &[hc_proto::method::NETWORK_STATUS]).await;
+        let req = core.read_request().await;
+        assert_eq!(req["method"], "network.status");
+        assert_eq!(req["params"], json!({}));
+        core.reply(
+            &req["id"],
+            json!({
+                "joined": true,
+                "mode": "cloud",
+                "own_name": "workstation",
+                "admin": true,
+                "relay_state": "ok",
+                "sync_state": "ready",
+                "members": [],
+                "blocked": [],
+                "shadowed": []
+            }),
+        )
+        .await;
+    });
+    store.submit(request(Action::NetworkStatus)).unwrap();
+    let out = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match out {
+        Outcome::NetworkStatus { core, status } => {
+            assert_eq!(core, "core-fake-1");
+            assert!(status.joined);
+            assert!(status.admin);
+            assert_eq!(status.own_name.as_deref(), Some("workstation"));
+        }
+        _ => panic!("expected Outcome::NetworkStatus"),
+    }
+    server.await.unwrap();
 }

@@ -130,3 +130,147 @@ async fn hidden_machines_are_omitted_from_sidebar_and_popup_unless_focused() {
             .any(|e| e.endpoint_id == remote("sandbox-1"))
     );
 }
+
+#[tokio::test]
+async fn shadowing_ssh_machine_offers_remove_ssh_entry_with_ssh_only_flag() {
+    let mut m = machine("box-a", "connected");
+    m.shadows_network = Some("box-a".into());
+    let mut app = app_multi(vec![], vec![m]);
+    app.view.features = vec![hc_proto::hello::feature::NETWORK.into()];
+    pending(&mut app);
+    app.area = (80, 24);
+    let rx = operations(&mut app);
+
+    let labels = machine_menu_labels(&mut app, remote("box-a"));
+    assert!(labels.contains(&"Remove SSH entry"), "{labels:?}");
+    assert!(!labels.contains(&"Remove machine"), "{labels:?}");
+
+    // Activating Remove SSH entry opens a confirm dialog that sends `ssh_only: true`.
+    app.hit_map.machines = vec![MachineHit {
+        rect: Rect::new(0, 0, 12, 1),
+        status_badge: Rect::default(),
+        collapse_toggle: Rect::default(),
+        endpoint_id: remote("box-a"),
+    }];
+    app.context_menu_press((1, 0));
+    let remove_idx = app
+        .menu
+        .as_ref()
+        .unwrap()
+        .items()
+        .iter()
+        .position(|i| i.label == "Remove SSH entry")
+        .unwrap();
+    app.menu.as_mut().unwrap().highlighted = remove_idx;
+    press(&mut app, Key::Enter);
+    assert!(app.dialog.is_some());
+
+    let server = tokio::spawn(one_request(rx, "machine.rm", json!({})));
+    press(&mut app, Key::Enter);
+    settle(&mut app).await;
+    assert_eq!(
+        server.await.unwrap(),
+        json!({"machine": "box-a", "ssh_only": true})
+    );
+}
+
+#[tokio::test]
+async fn network_popup_shows_status_details_and_toggles_block() {
+    let mut peer = machine("peer-a", "connected");
+    peer.network = true;
+    peer.admin = Some(true);
+    peer.inbound = Some("everyone".into());
+    peer.outbound = Some("everyone".into());
+    let mut app = app_multi(vec![], vec![peer]);
+    app.view.features = vec![hc_proto::hello::feature::NETWORK.into()];
+    pending(&mut app);
+    app.area = (80, 24);
+    let mut rx = operations(&mut app);
+
+    let labels = machine_menu_labels(&mut app, remote("peer-a"));
+    assert!(!labels.contains(&"Rename machine"), "{labels:?}");
+    assert!(labels.contains(&"Block device"), "{labels:?}");
+    assert!(labels.contains(&"Revoke device"), "{labels:?}");
+
+    // Inject network status and verify popup renders summary + peer detail line + block hint.
+    let core_id = app.view.core.as_ref().unwrap().id.clone();
+    app.network_status = Some((
+        core_id,
+        hc_proto::machine::NetworkStatusResult {
+            joined: true,
+            admin: true,
+            relay_state: Some("ok".into()),
+            sync_state: Some("ready".into()),
+            members: vec![
+                hc_proto::machine::NetworkMemberView {
+                    key: "k-self".into(),
+                    fingerprint: "fp0".into(),
+                    name: "local".into(),
+                    core_id: None,
+                    admin: true,
+                    is_self: true,
+                    blocked: false,
+                    inbound: "everyone".into(),
+                    outbound: "everyone".into(),
+                    expires_at: None,
+                },
+                hc_proto::machine::NetworkMemberView {
+                    key: "k-peer".into(),
+                    fingerprint: "fp1".into(),
+                    name: "peer-a".into(),
+                    core_id: None,
+                    admin: true,
+                    is_self: false,
+                    blocked: false,
+                    inbound: "everyone".into(),
+                    outbound: "everyone".into(),
+                    expires_at: None,
+                },
+            ],
+            ..Default::default()
+        },
+    ));
+
+    // Opening popup with `network` feature requests `network.status`; handle it then `machine.block`.
+    let server = tokio::spawn(async move {
+        let mut core = rx.recv().await.unwrap();
+        let hello = core.read_hello().await;
+        assert_eq!(hello["method"], "hello");
+        core.answer_hello(
+            true,
+            &["network.status", "machine.block"],
+            &[hc_proto::hello::feature::NETWORK],
+        )
+        .await;
+        let req1 = core.read_request().await;
+        assert_eq!(req1["method"], "network.status");
+        core.reply(
+            &req1["id"],
+            json!({"joined": true, "admin": true, "members": [], "blocked": [], "shadowed": []}),
+        )
+        .await;
+        let req2 = core.read_request().await;
+        assert_eq!(req2["method"], "machine.block");
+        core.reply(&req2["id"], json!({"key": "k-peer", "blocked": true}))
+            .await;
+        req2["params"].clone()
+    });
+
+    open_popup(&mut app);
+    select(&mut app, 1);
+    let screen = screen_lines(&draw_to(&mut app, 80, 24)).join("\n");
+    assert!(
+        screen.contains("network: 1 peer · admin · relay:ok"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("net · admin · in:everyone · out:everyone"),
+        "{screen}"
+    );
+    assert!(screen.contains("b block"), "{screen}");
+
+    // Press `b` to block the highlighted network device.
+    press(&mut app, Key::Char('b'));
+    settle(&mut app).await;
+    assert_eq!(server.await.unwrap(), json!({"machine": "peer-a"}));
+}

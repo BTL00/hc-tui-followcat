@@ -29,6 +29,13 @@ pub mod feature {
     /// `terminal.put_begin`/`put_chunk`/`put_finish`/`put_abort`: a file
     /// sent in acknowledged pieces instead of one `terminal.put`.
     pub const PUT_CHUNKS: &str = "put_chunks";
+    /// Fork `ended_by` attribution on finished/lost records and events, plus
+    /// the `ended.jsonl` journal.
+    pub const ENDED_BY: &str = "ended_by";
+    /// Encrypted peer-to-peer Herdr Network membership and device management.
+    pub const NETWORK: &str = "network";
+    /// Binary streams and TCP port forwarding over Herdr Network links.
+    pub const NETWORK_STREAM_V1: &str = "network_stream_v1";
 }
 
 /// Who a core is: a permanent random id and a display name.

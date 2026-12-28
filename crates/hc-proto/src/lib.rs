@@ -66,6 +66,14 @@ pub mod method {
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     /// The machines this core has added.
     pub const MACHINE_LIST: &str = "machine.list";
+    /// Remove an SSH machine or revoke a network device.
+    pub const MACHINE_RM: &str = "machine.rm";
+    /// Block or unblock a Herdr Network device locally.
+    pub const MACHINE_BLOCK: &str = "machine.block";
+    /// Update a Herdr Network device's access permissions.
+    pub const MACHINE_ACCESS: &str = "machine.access";
+    /// Query this core's Herdr Network membership, relays, sync state, and members.
+    pub const NETWORK_STATUS: &str = "network.status";
     /// Read an opaque JSON document and its version.
     pub const DOC_GET: &str = "doc.get";
     /// Compare-and-set an opaque document at its current version.

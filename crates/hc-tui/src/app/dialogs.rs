@@ -24,6 +24,7 @@ pub(super) enum Target {
     },
     MachineRemove {
         machine: String,
+        ssh_only: bool,
     },
     /// Agent-menu targets — hc-tui extension (parity.md).
     SendLine {
@@ -204,15 +205,24 @@ impl App {
             }),
         );
     }
+    #[cfg(test)]
     pub(super) fn machine_remove(&mut self, machine: String) {
+        self.machine_remove_with(machine, false, false);
+    }
+    pub(super) fn machine_remove_with(&mut self, machine: String, ssh_only: bool, network: bool) {
+        let (title, detail) = if ssh_only {
+            (
+                "Remove SSH entry?".into(),
+                format!("{machine} (keeps network device)"),
+            )
+        } else if network {
+            ("Revoke network device?".into(), machine.clone())
+        } else {
+            ("Remove machine?".into(), machine.clone())
+        };
         self.open_dialog(
-            Target::MachineRemove {
-                machine: machine.clone(),
-            },
-            Body::Confirm(Confirm {
-                title: "Remove machine?".into(),
-                detail: machine,
-            }),
+            Target::MachineRemove { machine, ssh_only },
+            Body::Confirm(Confirm { title, detail }),
         );
     }
 
@@ -362,8 +372,8 @@ impl App {
                     }))
                 }
             }
-            Target::MachineRemove { machine } => {
-                Some(Action::Machine(MachineOp::Remove { machine }))
+            Target::MachineRemove { machine, ssh_only } => {
+                Some(Action::Machine(MachineOp::Remove { machine, ssh_only }))
             }
             Target::SendLine {
                 terminal,

@@ -371,3 +371,64 @@ fn snapshot_and_whole_records_keep_status_ms_without_affecting_order() {
         initial_ranks
     );
 }
+
+#[test]
+fn finished_and_lost_events_sync_and_validate_ended_by() {
+    let mut inv = Inventory::unfiltered();
+    inv.replace(1, vec![term("t7")]);
+
+    let ended_by = json!({
+        "by": "die_with_parent",
+        "parent": "t1",
+        "parent_by": {"by": "terminal.kill", "caller": "t0"}
+    });
+    let effect = inv.apply(&ev(
+        2,
+        "finished",
+        Some("t7"),
+        json!({
+            "reason": "killed",
+            "exit_code": null,
+            "signal": 15,
+            "finished_ms": 1234,
+            "ended_by": ended_by,
+        }),
+    ));
+    assert_eq!(effect.changed, ["t7"]);
+    assert_eq!(
+        inv.get("t7").unwrap().extra.get("ended_by"),
+        Some(&ended_by)
+    );
+
+    // A subsequent end event without ended_by (or null) clears stale attribution.
+    inv.apply(&ev(
+        3,
+        "lost",
+        Some("t7"),
+        json!({
+            "reason": "holder_lost",
+            "exit_code": null,
+            "signal": null,
+            "finished_ms": null,
+        }),
+    ));
+    assert_eq!(inv.get("t7").unwrap().extra.get("ended_by"), None);
+
+    // Malformed non-object ended_by is rejected atomically.
+    let before = inv.get("t7").unwrap().clone();
+    let bad = inv.apply(&ev(
+        4,
+        "finished",
+        Some("t7"),
+        json!({
+            "reason": "killed",
+            "exit_code": null,
+            "signal": 9,
+            "finished_ms": 2000,
+            "ended_by": "not-an-object",
+        }),
+    ));
+    assert!(bad.malformed && bad.resync && inv.is_stale());
+    assert_eq!(inv.seq(), 3);
+    assert_eq!(inv.get("t7").unwrap(), &before);
+}

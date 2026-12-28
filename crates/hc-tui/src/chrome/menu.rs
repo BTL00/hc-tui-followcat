@@ -40,7 +40,13 @@ pub(crate) enum ContextMenuAction {
     MachineLogIn,
     MachineRename,
     MachineRemove,
+    MachineRemoveSsh,
+    MachineBlock,
+    MachineUnblock,
     MachineNewWorkspace,
+    NetworkLogin,
+    NetworkInvite,
+    NetworkStatus,
     Peek,
     SendLine,
     Interrupt,
@@ -86,6 +92,11 @@ pub(crate) enum ContextMenuTarget {
         name: Option<String>,
         connected: bool,
         can_log_in: bool,
+        network: bool,
+        shadows_network: bool,
+        blocked: bool,
+        network_capable: bool,
+        network_joined: bool,
     },
     /// hc-tui extension: the agent row menu (parity.md).
     Agent {
@@ -231,23 +242,74 @@ impl ContextMenu {
             // New workspace is offered on any connected machine (Local is
             // always connected) so a workspace can be made there, even on
             // an empty one. Connect is dropped where it would do nothing.
-            ContextMenuTarget::Machine { name: None, .. } => vec![
-                item("New workspace", Action::MachineNewWorkspace),
-                item("Add machine", Action::MachineAdd),
-            ],
+            ContextMenuTarget::Machine {
+                name: None,
+                network_capable,
+                network_joined,
+                ..
+            } => {
+                let mut items = vec![
+                    item("New workspace", Action::MachineNewWorkspace),
+                    item("Add machine", Action::MachineAdd),
+                ];
+                if *network_capable {
+                    if *network_joined {
+                        items.push(item("Network invite", Action::NetworkInvite));
+                    } else {
+                        items.push(item("Network login", Action::NetworkLogin));
+                    }
+                    items.push(item("Network status", Action::NetworkStatus));
+                }
+                items
+            }
+            ContextMenuTarget::Machine {
+                name: Some(_),
+                connected,
+                can_log_in,
+                network: true,
+                blocked,
+                network_capable,
+                ..
+            } => {
+                let mut items = Vec::new();
+                if *connected {
+                    items.push(item("New workspace", Action::MachineNewWorkspace));
+                } else if !*blocked {
+                    items.push(item("Connect", Action::MachineConnect));
+                    if *can_log_in {
+                        items.push(item("Log in", Action::MachineLogIn));
+                    }
+                }
+                if *network_capable {
+                    items.push(if *blocked {
+                        item("Unblock device", Action::MachineUnblock)
+                    } else {
+                        item("Block device", Action::MachineBlock)
+                    });
+                }
+                items.push(item("Revoke device", Action::MachineRemove));
+                items
+            }
             ContextMenuTarget::Machine {
                 name: Some(_),
                 connected: true,
+                shadows_network,
                 ..
             } => vec![
                 item("New workspace", Action::MachineNewWorkspace),
                 item("Rename machine", Action::MachineRename),
-                item("Remove machine", Action::MachineRemove),
+                if *shadows_network {
+                    item("Remove SSH entry", Action::MachineRemoveSsh)
+                } else {
+                    item("Remove machine", Action::MachineRemove)
+                },
             ],
             ContextMenuTarget::Machine {
                 name: Some(_),
                 connected: false,
                 can_log_in,
+                shadows_network,
+                ..
             } => {
                 let mut items = vec![item("Connect", Action::MachineConnect)];
                 if *can_log_in {
@@ -255,7 +317,11 @@ impl ContextMenu {
                 }
                 items.extend([
                     item("Rename machine", Action::MachineRename),
-                    item("Remove machine", Action::MachineRemove),
+                    if *shadows_network {
+                        item("Remove SSH entry", Action::MachineRemoveSsh)
+                    } else {
+                        item("Remove machine", Action::MachineRemove)
+                    },
                 ]);
                 items
             }

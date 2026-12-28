@@ -35,12 +35,24 @@ pub(super) struct MachinesPopup {
 /// core's socket only as `HC_TERMINAL_SOCKET`, which `hc` does not read.
 const LOGIN_SCRIPT: &str = r#"trap : INT; [ -n "$HC_TERMINAL_SOCKET" ] && export HC_SOCKET="${HC_SOCKET:-$HC_TERMINAL_SOCKET}"; hc machine login "$1" || { tty=$(stty -g 2>/dev/null) && { stty -icanon min 0 time 0; dd bs=4096 count=1; stty "$tty"; } >/dev/null 2>&1; printf "\nLogin failed. Press Enter to close.\n"; read -r _; }"#;
 
+/// Runs an interactive `hc network <subcommand>` (`login`, `invite`, `status`)
+/// in a popup terminal on the core's machine and keeps its output open until
+/// Enter so approval URLs, invite tokens, or status details stay copyable.
+const NETWORK_SCRIPT: &str = r#"trap : INT; [ -n "$HC_TERMINAL_SOCKET" ] && export HC_SOCKET="${HC_SOCKET:-$HC_TERMINAL_SOCKET}"; hc network "$1"; printf "\nPress Enter to close.\n"; read -r _"#;
+
 /// The shell line of the login terminal. `sh -c` because the core's shell
 /// need not be POSIX.
 pub(super) fn login_line(machine: &str) -> String {
     format!(
         "sh -c '{LOGIN_SCRIPT}' sh {}",
         super::creation::shell_quote(machine)
+    )
+}
+
+fn network_line(subcommand: &str) -> String {
+    format!(
+        "sh -c '{NETWORK_SCRIPT}' sh {}",
+        super::creation::shell_quote(subcommand)
     )
 }
 
@@ -57,10 +69,46 @@ impl Login {
 }
 
 impl App {
+    pub(super) fn supports_network(&self) -> bool {
+        self.view
+            .features
+            .iter()
+            .any(|f| f == hc_proto::hello::feature::NETWORK)
+    }
+
+    pub(super) fn current_network_status(&self) -> Option<&hc_proto::machine::NetworkStatusResult> {
+        let core_id = self.view.core.as_ref().map(|c| c.id.as_str())?;
+        self.network_status
+            .as_ref()
+            .filter(|(id, _)| id == core_id)
+            .map(|(_, status)| status)
+    }
+
+    pub(super) fn network_is_joined(&self) -> bool {
+        self.current_network_status()
+            .is_some_and(|status| status.joined)
+            || self.view.machines.iter().flatten().any(|m| m.network)
+    }
+
+    pub(super) fn listed_machine(&self, name: &str) -> Option<&hc_proto::machine::MachineView> {
+        self.view
+            .machines
+            .iter()
+            .flatten()
+            .find(|listed| listed.name == name)
+    }
+
+    pub(super) fn request_network_status(&mut self) {
+        if self.core_link_online() && self.supports_network() && self.operations.is_some() {
+            self.submit_action(Action::NetworkStatus);
+        }
+    }
+
     pub(super) fn open_machines(&mut self) {
         self.machines = Some(MachinesPopup {
             selected: ClientEndpointId::Local,
         });
+        self.request_network_status();
         self.sched.mark_dirty(Instant::now());
     }
 
@@ -184,10 +232,26 @@ impl App {
 
     /// A `machine = "local"` popup command: it runs on the core's machine.
     fn open_machine_login(&mut self, machine: &str) {
+        self.open_machine_popup_command("machine login", login_line(machine));
+    }
+
+    pub(super) fn open_network_login(&mut self) {
+        self.open_machine_popup_command("network login", network_line("login"));
+    }
+
+    pub(super) fn open_network_invite(&mut self) {
+        self.open_machine_popup_command("network invite", network_line("invite"));
+    }
+
+    pub(super) fn open_network_status(&mut self) {
+        self.open_machine_popup_command("network status", network_line("status"));
+    }
+
+    fn open_machine_popup_command(&mut self, label: &str, command_line: String) {
         let command = CustomCommandKeybind {
             bindings: Default::default(),
-            label: "machine login".into(),
-            command: login_line(machine),
+            label: label.into(),
+            command: command_line,
             action: CustomCommandAction::Popup,
             description: None,
             // A wrapped URL copies with line breaks in it.
@@ -237,7 +301,126 @@ impl App {
             .take_if(|login| login.terminal.as_deref() == Some(terminal));
         if closed.is_some() && !self.sync_core_drift() {
             self.watcher.refresh_machines();
+            if self.supports_network() {
+                self.request_network_status();
+            }
         }
+    }
+
+    fn network_summary_line(&self) -> Option<String> {
+        let status = self.current_network_status()?;
+        if !status.joined {
+            return Some("network: not joined".into());
+        }
+        let mut parts = Vec::new();
+        let peers = status.members.iter().filter(|m| !m.is_self).count();
+        parts.push(format!(
+            "{peers} {}",
+            if peers == 1 { "peer" } else { "peers" }
+        ));
+        if status.admin {
+            parts.push("admin".into());
+        }
+        if let Some(relay) = status.relay_state.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("relay:{relay}"));
+        }
+        if let Some(sync) = status.sync_state.as_deref().filter(|s| !s.is_empty())
+            && sync != "ready"
+        {
+            parts.push(format!("sync:{sync}"));
+        }
+        if !status.blocked.is_empty() {
+            parts.push(format!("{} blocked", status.blocked.len()));
+        }
+        Some(format!("network: {}", parts.join(" · ")))
+    }
+
+    fn selected_machine_detail_line(&self, id: &ClientEndpointId) -> Option<String> {
+        let ClientEndpointId::Remote(name) = id else {
+            return None;
+        };
+        let m = self.listed_machine(name)?;
+        let mut parts = Vec::new();
+        if m.network {
+            parts.push("net".into());
+            if m.admin == Some(true) {
+                parts.push("admin".into());
+            }
+            if let Some(inbound) = m.inbound.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("in:{inbound}"));
+            }
+            if let Some(outbound) = m.outbound.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("out:{outbound}"));
+            }
+            if let Some(exp) = m.expires_at {
+                parts.push(format_expiry(exp));
+            }
+        } else if let Some(shadowed) = m.shadows_network.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("ssh shadows net:{shadowed}"));
+        }
+        if let Some(why) = m.why.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(crate::sidebar::clean(why));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn machines_hint(
+        &self,
+        selected: &ClientEndpointId,
+        enter: EnterAction,
+        can_new_workspace: bool,
+    ) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        match enter {
+            EnterAction::LogIn => parts.push("enter log in"),
+            EnterAction::Connect => parts.push("enter connect"),
+            EnterAction::Nothing if can_new_workspace => parts.push("n workspace"),
+            EnterAction::Nothing => {}
+        }
+        if self.core_link_online() && self.supports_network() {
+            match selected {
+                ClientEndpointId::Local => {
+                    if self.network_is_joined() {
+                        parts.push("I invite");
+                    } else {
+                        parts.push("L net login");
+                    }
+                    parts.push("S status");
+                }
+                ClientEndpointId::Remote(name) => {
+                    if let Some(m) = self.listed_machine(name)
+                        && m.network
+                    {
+                        parts.push(if m.state == "blocked" {
+                            "b unblock"
+                        } else {
+                            "b block"
+                        });
+                    }
+                }
+            }
+        }
+        parts.push("esc close");
+        parts.join(" · ")
+    }
+
+    fn toggle_block_selected(&mut self) {
+        if !self.core_link_online() || !self.supports_network() {
+            return;
+        }
+        let Some(ClientEndpointId::Remote(name)) =
+            self.machines.as_ref().map(|p| p.selected.clone())
+        else {
+            return;
+        };
+        let Some(listed) = self.listed_machine(&name) else {
+            return;
+        };
+        if !listed.network {
+            return;
+        }
+        let off = listed.state == "blocked";
+        self.submit_action(Action::Machine(MachineOp::Block { machine: name, off }));
     }
 
     /// Draws the open popup over a dimmed backdrop and records its row hit
@@ -256,12 +439,19 @@ impl App {
         self.want_cursor.anchor = None;
         let enter = self.machine_enter_action(&machines.selected);
         let can_new_workspace = self.machine_takes_new_workspace(&machines.selected);
+        let network_line = self.network_summary_line();
+        let detail_line = self.selected_machine_detail_line(&machines.selected);
+        let hint = self.machines_hint(&machines.selected, enter, can_new_workspace);
+        let extra = crate::chrome::machines::MachinesExtra {
+            network_line: network_line.as_deref(),
+            detail_line: detail_line.as_deref(),
+            hint: &hint,
+        };
         let (rows, area) = crate::chrome::machines::render(
             buf,
             &self.projection.endpoints,
             &machines.selected,
-            enter,
-            can_new_workspace,
+            &extra,
             &self.shell.palette,
         );
         self.hit_map.machine_rows = rows;
@@ -280,6 +470,16 @@ impl App {
             // popup — a workspace with a terminal on that machine, even an
             // empty one. Local and online machines only.
             KeyCode::Char('n') => self.new_terminal_on_selected(),
+            KeyCode::Char('b') => self.toggle_block_selected(),
+            KeyCode::Char('L') if self.core_link_online() && self.supports_network() => {
+                self.open_network_login();
+            }
+            KeyCode::Char('I') if self.core_link_online() && self.supports_network() => {
+                self.open_network_invite();
+            }
+            KeyCode::Char('S') if self.core_link_online() && self.supports_network() => {
+                self.open_network_status();
+            }
             _ => {}
         }
         self.sched.mark_dirty(Instant::now());
@@ -301,5 +501,23 @@ impl App {
             popup.selected = id;
             self.activate_machine();
         }
+    }
+}
+
+fn format_expiry(expires_at_secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if expires_at_secs <= now {
+        return "expired".into();
+    }
+    let rem = expires_at_secs - now;
+    if rem >= 86_400 {
+        format!("exp:{}d", rem / 86_400)
+    } else if rem >= 3_600 {
+        format!("exp:{}h", rem / 3_600)
+    } else {
+        format!("exp:{}m", (rem / 60).max(1))
     }
 }

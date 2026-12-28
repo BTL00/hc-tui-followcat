@@ -96,6 +96,12 @@ pub(super) fn check(event: &EventParams) -> Result<(), &'static str> {
                     return malformed("end data misses a documented member");
                 }
             }
+            if !data
+                .get("ended_by")
+                .is_none_or(|value| value.is_null() || value.is_object())
+            {
+                return malformed("malformed ended_by");
+            }
             if serde_json::from_value::<EndData>(data.clone()).is_err() {
                 return malformed(if kind == event_kind::LOST {
                     "malformed lost data"
@@ -310,6 +316,14 @@ fn apply_partial(record: &mut Terminal, kind: &str, data: &Value) -> bool {
             record.signal = end.signal;
             record.finished_ms = end.finished_ms;
             record.foreground = None;
+            match data.get("ended_by") {
+                Some(ended_by) if !ended_by.is_null() => {
+                    record.extra.insert("ended_by".into(), ended_by.clone());
+                }
+                _ => {
+                    record.extra.remove("ended_by");
+                }
+            }
             true
         }
         event_kind::STATUS => {

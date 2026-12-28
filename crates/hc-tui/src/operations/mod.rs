@@ -121,6 +121,8 @@ pub enum Action {
     /// Machine management RPCs — no foreign document is touched. The
     /// reference TUI has no machine dialogs (parity.md).
     Machine(MachineOp),
+    /// Read-only `network.status` fetch for the Machines popup (hc-tui only).
+    NetworkStatus,
     /// Agent-menu operations — hc-tui extensions (parity.md). Each
     /// verifies the terminal's incarnation (`created_ms`) before acting,
     /// like `Close`.
@@ -283,10 +285,16 @@ pub enum Outcome {
         terminal: String,
         path: String,
     },
-    /// A `machine.connect` succeeded on `core`; the UI uses this to trigger
-    /// an immediate `machine.list` refresh when still viewing the same core.
+    /// A `machine.connect` (or `machine.block`) succeeded on `core`; the UI
+    /// uses this to trigger an immediate `machine.list` refresh when still
+    /// viewing the same core.
     MachineConnected {
         core: String,
+    },
+    /// A `network.status` fetch landed for `core`.
+    NetworkStatus {
+        core: String,
+        status: Box<hc_proto::machine::NetworkStatusResult>,
     },
     /// Worktree prepare facts landed; `core` fences a reconnect like
     /// `Written`.
@@ -335,7 +343,8 @@ pub enum MachineOp {
     Add { target: String },
     Connect { machine: String },
     Rename { machine: String, new_name: String },
-    Remove { machine: String },
+    Remove { machine: String, ssh_only: bool },
+    Block { machine: String, off: bool },
 }
 
 pub struct Request {

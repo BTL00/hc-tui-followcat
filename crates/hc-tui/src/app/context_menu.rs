@@ -43,11 +43,22 @@ impl App {
             // Online; the Local row's own items never depend on this.
             let connected = self.endpoint_is_online(&hit);
             let can_log_in = self.machine_enter_action(&hit) == EnterAction::LogIn;
+            let listed = name.as_deref().and_then(|n| self.listed_machine(n));
+            let network = listed.is_some_and(|m| m.network);
+            let shadows_network = listed.is_some_and(|m| m.shadows_network.is_some());
+            let blocked = listed.is_some_and(|m| m.state == "blocked");
+            let network_capable = self.supports_network();
+            let network_joined = self.network_is_joined();
             self.menu = Some(ContextMenu {
                 target: ContextMenuTarget::Machine {
                     name,
                     connected,
                     can_log_in,
+                    network,
+                    shadows_network,
+                    blocked,
+                    network_capable,
+                    network_joined,
                 },
                 x: point.0,
                 y: point.1,
@@ -345,11 +356,14 @@ impl App {
                     _ => {}
                 }
             }
-            ContextMenuTarget::Machine { name, .. } => match (name, action) {
+            ContextMenuTarget::Machine { name, network, .. } => match (name, action) {
                 (_, ContextMenuAction::MachineNewWorkspace) => {
                     self.new_workspace_on_machine(name.as_deref());
                 }
                 (None, ContextMenuAction::MachineAdd) => self.machine_add(),
+                (None, ContextMenuAction::NetworkLogin) => self.open_network_login(),
+                (None, ContextMenuAction::NetworkInvite) => self.open_network_invite(),
+                (None, ContextMenuAction::NetworkStatus) => self.open_network_status(),
                 (Some(machine), ContextMenuAction::MachineConnect) => {
                     self.submit_action(Action::Machine(crate::operations::MachineOp::Connect {
                         machine: machine.clone(),
@@ -362,7 +376,22 @@ impl App {
                     self.machine_rename(machine.clone());
                 }
                 (Some(machine), ContextMenuAction::MachineRemove) => {
-                    self.machine_remove(machine.clone());
+                    self.machine_remove_with(machine.clone(), false, *network);
+                }
+                (Some(machine), ContextMenuAction::MachineRemoveSsh) => {
+                    self.machine_remove_with(machine.clone(), true, false);
+                }
+                (Some(machine), ContextMenuAction::MachineBlock) => {
+                    self.submit_action(Action::Machine(crate::operations::MachineOp::Block {
+                        machine: machine.clone(),
+                        off: false,
+                    }));
+                }
+                (Some(machine), ContextMenuAction::MachineUnblock) => {
+                    self.submit_action(Action::Machine(crate::operations::MachineOp::Block {
+                        machine: machine.clone(),
+                        off: true,
+                    }));
                 }
                 _ => {}
             },

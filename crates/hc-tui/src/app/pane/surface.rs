@@ -238,12 +238,9 @@ impl Pane {
             Some(term) => match classify(term) {
                 // Live or starting: attachable, no reason to park.
                 Life::Live | Life::Pending => None,
-                Life::Finished => Some(match &term.reason {
-                    Some(r) => format!("finished·{}", crate::sidebar::clean(r)),
-                    None => "finished".into(),
-                }),
+                Life::Finished => Some(format_gone_reason("finished", term)),
                 Life::Lost => Some(match &term.reason {
-                    Some(r) => format!("lost·{}", crate::sidebar::clean(r)),
+                    Some(_) => format_gone_reason("lost", term),
                     None => "lost — waiting for restart".into(),
                 }),
                 Life::Other(word) => Some(match &term.reason {
@@ -287,6 +284,22 @@ impl Pane {
             // the authoritative reason.
             (State::Down { .. }, Some(reason)) => {
                 self.discard_pending_incarnation();
+                self.state = State::Gone {
+                    spec,
+                    reason,
+                    permanent: false,
+                };
+            }
+            // Refresh a non-permanent Gone banner when reason or `ended_by`
+            // attribution changes.
+            (
+                State::Gone {
+                    permanent,
+                    reason: current,
+                    ..
+                },
+                Some(reason),
+            ) if !permanent && *current != reason => {
                 self.state = State::Gone {
                     spec,
                     reason,
@@ -442,5 +455,120 @@ impl Pane {
             }
             State::Gone { spec, reason, .. } => format!("{} · {reason}", spec.terminal),
         }
+    }
+}
+
+fn format_gone_reason(prefix: &str, term: &hc_proto::terminal::Terminal) -> String {
+    let clean_reason = term.reason.as_deref().map(crate::sidebar::clean);
+    let mut text = match clean_reason.as_deref().filter(|s| !s.is_empty()) {
+        Some(r) => format!("{prefix}·{r}"),
+        None => prefix.into(),
+    };
+    if let Some(who) = format_ended_by(term)
+        && clean_reason.as_deref() != who.strip_prefix("by ")
+    {
+        text.push_str(" · ");
+        text.push_str(&who);
+    }
+    text
+}
+
+/// Concise, sanitized summary of the fork's `ended_by` attribution, if present.
+pub(crate) fn format_ended_by(term: &hc_proto::terminal::Terminal) -> Option<String> {
+    let ended = term.extra.get("ended_by")?.as_object()?;
+    let by = crate::sidebar::clean(ended.get("by")?.as_str()?);
+    if by.is_empty() {
+        return None;
+    }
+    let field = |key: &str| {
+        ended
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(crate::sidebar::clean)
+            .filter(|s| !s.is_empty())
+    };
+    let mut detail = if by == "die_with_parent" {
+        match field("parent") {
+            Some(parent) => format!("by parent {parent}"),
+            None => "by die_with_parent".into(),
+        }
+    } else if matches!(by.as_str(), "terminal.kill" | "terminal.rm") {
+        let actor = field("terminal")
+            .or_else(|| field("caller"))
+            .or_else(|| field("comm"));
+        match actor {
+            Some(who) => format!("by {by} ({who})"),
+            None => format!("by {by}"),
+        }
+    } else {
+        format!("by {by}")
+    };
+    if let Some(core) = field("core") {
+        detail.push_str(&format!(" via {core}"));
+    }
+    Some(detail)
+}
+
+#[cfg(test)]
+mod ended_by_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn finished_term(
+        reason: Option<&str>,
+        ended_by: Option<serde_json::Value>,
+    ) -> hc_proto::terminal::Terminal {
+        let mut term = crate::sidebar::fixture::term("t7");
+        term.state = "finished".into();
+        term.reason = reason.map(str::to_owned);
+        if let Some(value) = ended_by {
+            term.extra.insert("ended_by".into(), value);
+        }
+        term
+    }
+
+    #[test]
+    fn formats_ended_by_without_duplicating_same_reason() {
+        assert_eq!(
+            format_gone_reason("finished", &finished_term(Some("killed"), None)),
+            "finished·killed"
+        );
+        assert_eq!(
+            format_gone_reason(
+                "finished",
+                &finished_term(
+                    Some("killed"),
+                    Some(json!({"by": "terminal.kill", "terminal": "t1", "comm": "hc"}))
+                )
+            ),
+            "finished·killed · by terminal.kill (t1)"
+        );
+        assert_eq!(
+            format_gone_reason(
+                "finished",
+                &finished_term(
+                    Some("killed"),
+                    Some(json!({"by": "die_with_parent", "parent": "t0"}))
+                )
+            ),
+            "finished·killed · by parent t0"
+        );
+        assert_eq!(
+            format_gone_reason(
+                "finished",
+                &finished_term(Some("server_stop"), Some(json!({"by": "server_stop"})))
+            ),
+            "finished·server_stop"
+        );
+        assert_eq!(
+            format_gone_reason(
+                "finished",
+                &finished_term(
+                    Some("killed"),
+                    Some(json!({"by": "terminal.kill", "caller": "box/t3", "core": "box"}))
+                )
+            ),
+            "finished·killed · by terminal.kill (box/t3) via box"
+        );
     }
 }

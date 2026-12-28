@@ -12,17 +12,8 @@ use super::render::{display_width, put_right_text, put_text};
 use super::snapshot::{ClientEndpointId, ClientShellEndpoint};
 
 const TITLE: &str = "machines";
-/// `n` on a row: the machine menu's New workspace. The hint for a machine
-/// that takes one, where Enter does nothing (`Local`, an online machine).
-const NEW_WORKSPACE_HINT: &str = "n workspace · esc close";
-/// The hint for an offline machine, where `n` does nothing and Enter is
-/// the way in.
-const CONNECT_HINT: &str = "enter connect · esc close";
-const LOGIN_HINT: &str = "enter log in · esc close";
-/// The hint when neither `n` nor Enter does anything (the core link is
-/// down).
-const CLOSE_HINT: &str = "esc close";
 const WIDTH: u16 = 40;
+const DETAIL_WIDTH: u16 = 54;
 /// The title, the blank row above the hint and the hint.
 const FIXED_ROWS: u16 = 3;
 
@@ -37,22 +28,40 @@ pub(crate) enum EnterAction {
     LogIn,
 }
 
+/// Optional Herdr Network header/detail lines and dynamic hint for the popup.
+#[derive(Debug, Default)]
+pub(crate) struct MachinesExtra<'a> {
+    pub network_line: Option<&'a str>,
+    pub detail_line: Option<&'a str>,
+    pub hint: &'a str,
+}
+
 /// Draws the popup over `buffer`. A list taller than the screen scrolls
 /// just far enough to keep `selected` visible.
 pub(crate) fn render(
     buffer: &mut Buffer,
     endpoints: &[ClientShellEndpoint],
     selected: &ClientEndpointId,
-    enter: EnterAction,
-    can_new_workspace: bool,
+    extra: &MachinesExtra<'_>,
     palette: &Palette,
 ) -> (MachineRows, Rect) {
     let count = u16::try_from(endpoints.len()).unwrap_or(u16::MAX);
+    let header_rows = u16::from(extra.network_line.is_some());
+    let detail_rows = u16::from(extra.detail_line.is_some());
+    let fixed_rows = FIXED_ROWS + header_rows + detail_rows;
+    let width = if extra.network_line.is_some()
+        || extra.detail_line.is_some()
+        || display_width(extra.hint) + 4 > WIDTH
+    {
+        DETAIL_WIDTH
+    } else {
+        WIDTH
+    };
     let Some(geometry) = open_centered(
         buffer,
         buffer.area,
-        WIDTH,
-        count.saturating_add(FIXED_ROWS),
+        width,
+        count.saturating_add(fixed_rows),
         20,
         3,
         palette.accent,
@@ -64,9 +73,14 @@ pub(crate) fn render(
     let inner = geometry.inner;
     let base = Style::default().fg(palette.text).bg(overlay_bg(palette));
     // A screen too short for the title and hint keeps the rows.
-    let framed = inner.height > FIXED_ROWS;
+    let framed = inner.height > fixed_rows;
+    let list_top = if framed {
+        inner.y + 1 + header_rows
+    } else {
+        inner.y
+    };
     let list = if framed {
-        Rect::new(inner.x, inner.y + 1, inner.width, inner.height - FIXED_ROWS)
+        Rect::new(inner.x, list_top, inner.width, inner.height - fixed_rows)
     } else {
         inner
     };
@@ -75,15 +89,6 @@ pub(crate) fn render(
         .position(|endpoint| &endpoint.endpoint_id == selected)
         .unwrap_or(0);
     if framed {
-        // `n` is only advertised on a machine that can take a new
-        // workspace; on an offline machine Enter is the way in, and with
-        // the core link down neither does anything.
-        let hint = match enter {
-            EnterAction::LogIn => LOGIN_HINT,
-            EnterAction::Connect => CONNECT_HINT,
-            EnterAction::Nothing if can_new_workspace => NEW_WORKSPACE_HINT,
-            EnterAction::Nothing => CLOSE_HINT,
-        };
         put_text(
             buffer,
             inner.x,
@@ -92,12 +97,32 @@ pub(crate) fn render(
             TITLE,
             base.add_modifier(Modifier::BOLD),
         );
+        if let Some(line) = extra.network_line {
+            put_text(
+                buffer,
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                line,
+                base.fg(palette.subtext0),
+            );
+        }
+        if let Some(detail) = extra.detail_line {
+            put_text(
+                buffer,
+                inner.x,
+                inner.bottom() - 2,
+                inner.width,
+                detail,
+                base.fg(palette.subtext0),
+            );
+        }
         put_text(
             buffer,
             inner.x,
             inner.bottom() - 1,
             inner.width,
-            hint,
+            extra.hint,
             base.fg(palette.overlay0),
         );
     }

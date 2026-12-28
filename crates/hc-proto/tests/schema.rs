@@ -1,13 +1,13 @@
 //! Conformance checks between our hand-written types and the pinned OpenRPC
 //! schema in `tests/fixtures/hc.openrpc.json` (herdr-core
-//! `c7517808d64f06609e4ecf0db1757005373cc3a3`, Apache-2.0 — see
+//! `0.1.23-followcat.1` / upstream `d8bfa75a`, Apache-2.0 — see
 //! `fixtures/README.md`). They catch renamed/removed fields and methods the
 //! schema does not declare, in both directions where feasible.
 
 use hc_proto::doc::{DocGetParams, DocGetResult, DocSetParams, DocSetResult};
 use hc_proto::events::{SubscribeParams, SubscribeResult};
 use hc_proto::hello::{CoreInfo, HelloParams, HelloResult};
-use hc_proto::machine::MachineListResult;
+use hc_proto::machine::{MachineListResult, NetworkStatusResult};
 use hc_proto::method;
 use hc_proto::terminal::{
     AttachParams, AttachResult, Display, InitialSize, ListParams, ListResult, ReadParams,
@@ -56,6 +56,10 @@ fn modeled_methods_exist_and_are_by_name() {
         method::TERMINAL_ATTACH,
         method::EVENTS_SUBSCRIBE,
         method::MACHINE_LIST,
+        method::MACHINE_RM,
+        method::MACHINE_BLOCK,
+        method::MACHINE_ACCESS,
+        method::NETWORK_STATUS,
         method::DOC_GET,
     ] {
         let schema = schema();
@@ -224,7 +228,11 @@ fn typed_params_match_schema() {
     );
 
     // Methods we call without a params struct must not require any.
-    for method in [method::MACHINE_LIST, method::RPC_DISCOVER] {
+    for method in [
+        method::MACHINE_LIST,
+        method::NETWORK_STATUS,
+        method::RPC_DISCOVER,
+    ] {
         let schema = schema();
         let m = method_schema(&schema, method);
         let required = m["params"]
@@ -320,6 +328,7 @@ fn minimal_results_deserialize_into_our_types() {
     let _: AttachResult = decodes(method::TERMINAL_ATTACH);
     let _: SubscribeResult = decodes(method::EVENTS_SUBSCRIBE);
     let _: MachineListResult = decodes(method::MACHINE_LIST);
+    let _: NetworkStatusResult = decodes(method::NETWORK_STATUS);
     let _: DocGetResult = decodes(method::DOC_GET);
     let _: DocSetResult = decodes(method::DOC_SET);
 }

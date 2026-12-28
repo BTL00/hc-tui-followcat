@@ -214,3 +214,50 @@ fn without_mode_2048_replies_strips_only_csi_48_t() {
         b"\x1b[48;t\x1b[48;24;80"
     );
 }
+
+#[tokio::test]
+async fn size_control_lost_close_reconnects_and_renegotiates() {
+    let (mut pane, mut rx, mut accept) = rig();
+    pane.allocate(80, 24, SizeIntent::Passive);
+    pane.want_with_intent(Some(spec(Role::Active)), OpenIntent::PASSIVE);
+    let (mut core, _) = serve_size_control(&mut accept, 80, 24).await;
+    step_until_live(&mut pane, &mut rx).await;
+    send_size_control(&mut pane, &mut rx, &mut core, 80, 24, true).await;
+    paint(&mut pane, &mut rx, &mut core, b"before").await;
+
+    // A relay losing size_control closes the channel with `size_control_lost`.
+    core.send(&Frame::close(CH, br#"{"reason":"size_control_lost"}"#).encode())
+        .await;
+    timeout(T, async {
+        loop {
+            let ev = rx.recv().await.expect("pane event channel");
+            let is_closed = matches!(
+                ev,
+                PaneEv::Out {
+                    out: Output::Closed(_),
+                    ..
+                }
+            );
+            pane.on_event(ev, Instant::now());
+            if is_closed {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("close event deadline");
+    assert!(
+        pane.notice()
+            .is_some_and(|n| n.title == "Terminal disconnected"),
+        "size_control_lost should park pane Down for automatic reconnect"
+    );
+    let wake = pane.next_wake().expect("retry armed");
+    assert!(pane.fire_retry(wake));
+    let (mut core2, req2) = serve_size_control(&mut accept, 80, 24).await;
+    assert_eq!(req2["params"]["size_control"], true);
+    assert_eq!(req2["params"]["resumed"], true);
+    step_until_live(&mut pane, &mut rx).await;
+    send_size_control(&mut pane, &mut rx, &mut core2, 80, 24, true).await;
+    paint(&mut pane, &mut rx, &mut core2, b"after").await;
+    assert!(pane.notice().is_none());
+}

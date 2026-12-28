@@ -49,7 +49,7 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
         .await
         .map(|w| Outcome::Written(Box::new(w))),
         Action::Machine(op) => {
-            let connected = matches!(op, MachineOp::Connect { .. });
+            let refresh = matches!(op, MachineOp::Connect { .. } | MachineOp::Block { .. });
             let (method, params) = match op {
                 MachineOp::Add { target } => ("machine.add", json!({"target": target})),
                 MachineOp::Connect { machine } => ("machine.connect", json!({"machine": machine})),
@@ -57,19 +57,46 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
                     "machine.rename",
                     json!({"machine": machine, "new_name": new_name}),
                 ),
-                MachineOp::Remove { machine } => ("machine.rm", json!({"machine": machine})),
+                MachineOp::Remove { machine, ssh_only } => (
+                    "machine.rm",
+                    if ssh_only {
+                        json!({"machine": machine, "ssh_only": true})
+                    } else {
+                        json!({"machine": machine})
+                    },
+                ),
+                MachineOp::Block { machine, off } => (
+                    "machine.block",
+                    if off {
+                        json!({"machine": machine, "off": true})
+                    } else {
+                        json!({"machine": machine})
+                    },
+                ),
             };
             client
                 .call(method, Some(params))
                 .await
                 .map_err(|e| e.to_string())?;
-            if connected {
+            if refresh {
                 Ok(Outcome::MachineConnected {
                     core: client.core().id.clone(),
                 })
             } else {
                 Ok(Outcome::Done)
             }
+        }
+        Action::NetworkStatus => {
+            let value = client
+                .call(hc_proto::method::NETWORK_STATUS, Some(json!({})))
+                .await
+                .map_err(|e| e.to_string())?;
+            let status: hc_proto::machine::NetworkStatusResult =
+                serde_json::from_value(value).map_err(|e| format!("network.status: {e}"))?;
+            Ok(Outcome::NetworkStatus {
+                core: client.core().id.clone(),
+                status: Box::new(status),
+            })
         }
         Action::SendLine {
             terminal,

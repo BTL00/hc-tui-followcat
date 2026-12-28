@@ -336,7 +336,7 @@ pub(super) fn draw_rail_dragged(
 ) -> (ratatui::buffer::Buffer, crate::chrome::render::ShellHitMap) {
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, w, h));
     let layout = app.shell.layout_config().layout(w, h, true, 1, h);
-    let diag = crate::chrome::render::MachineDiagnostics;
+    let diag = crate::chrome::render::MachineDiagnostics::default();
     let state = crate::chrome::render::ShellRenderState {
         machine_diagnostics: &diag,
         endpoints: &app.projection.endpoints,

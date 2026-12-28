@@ -237,6 +237,15 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
                 .terminal;
             Ok(Outcome::Ran(terminal.address, terminal.created_ms))
         }
+        Action::EditScrollback {
+            content,
+            line,
+            cwd,
+            machine,
+            env,
+            size,
+            display,
+        } => edit_scrollback_popup(client, &content, line, cwd, machine, env, size, display).await,
         Action::PeekKeep {
             edit,
             terminal,
@@ -439,4 +448,150 @@ pub(super) async fn verify_incarnation(
         return Err(format!("{what} target was replaced; reopen the menu"));
     }
     Ok(())
+}
+
+/// Creates a private (`0700` dir, `0600` file) scrollback snapshot from stdin
+/// (`machine.exec` `input`) and prints its path on stdout.
+const SCROLLBACK_WRITE_SCRIPT: &str = r#"umask 077
+tmp="${TMPDIR:-/tmp}"
+dir=$(mktemp -d "${tmp%/}/hc-scrollback.XXXXXX") || exit 1
+file="$dir/scrollback.txt"
+if ! cat > "$file"; then
+  rm -rf "$dir"
+  exit 1
+fi
+printf '%s\n' "$file""#;
+
+/// Opens `$1` in `$VISUAL` / `$EDITOR` (or a terminal fallback) at optional
+/// 1-based line `$2` while keeping the outer shell alive so `trap` always
+/// removes the private temp directory on exit or early popup dismissal.
+const SCROLLBACK_EDITOR_SCRIPT: &str = r#"file="$1"; line="$2"; dir="${file%/*}"
+cleanup() {
+  case "$dir" in
+    */hc-scrollback.*) rm -rf "$dir" ;;
+  esac
+}
+trap cleanup EXIT HUP INT TERM
+ed="${VISUAL:-${EDITOR:-}}"
+if [ -z "$ed" ]; then
+  for cand in nvim vim vi nano less; do
+    if command -v "$cand" >/dev/null 2>&1; then ed="$cand"; break; fi
+  done
+fi
+[ -n "$ed" ] || { printf 'No editor found ($VISUAL/$EDITOR/nvim/vim/vi/nano/less)\n'; read -r _; exit 1; }
+set -- $ed
+prog="$1"; shift
+base="${prog##*/}"
+if [ -n "$line" ]; then
+  case "$base" in
+    vi|vim|nvim|nano|emacs|emacsclient|kak|micro|joe) "$prog" "$@" "+$line" -- "$file" ;;
+    hx|helix) "$prog" "$@" "$file:$line" ;;
+    less) "$prog" "$@" "+${line}G" -- "$file" ;;
+    code|code-insiders|codium|cursor|zed|subl) "$prog" "$@" --goto "$file:$line" ;;
+    *) "$prog" "$@" "$file" ;;
+  esac
+else
+  "$prog" "$@" "$file"
+fi"#;
+
+const SCROLLBACK_CLEANUP_SCRIPT: &str = r#"dir="${1%/*}"
+case "$dir" in
+  */hc-scrollback.*) rm -rf "$dir" ;;
+esac"#;
+
+const SCROLLBACK_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SCROLLBACK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[allow(clippy::too_many_arguments)]
+async fn edit_scrollback_popup(
+    client: &Client,
+    content: &[u8],
+    line: Option<u32>,
+    cwd: Option<String>,
+    machine: Option<String>,
+    env: BTreeMap<String, String>,
+    size: Option<hc_proto::terminal::InitialSize>,
+    display: Option<hc_proto::terminal::Display>,
+) -> Result<Outcome, String> {
+    let write_params = json!({
+        "argv": ["sh", "-c", SCROLLBACK_WRITE_SCRIPT],
+        "on": machine,
+        "input": crate::selection::base64_encode(content),
+        "timeout": SCROLLBACK_EXEC_TIMEOUT.as_secs_f64(),
+    });
+    let exec_result = client
+        .call_timeout("machine.exec", Some(write_params), SCROLLBACK_EXEC_TIMEOUT)
+        .await
+        .map_err(|e| format!("Scrollback snapshot failed: {e}"))?;
+    if exec_result["timed_out"].as_bool().unwrap_or(false) {
+        return Err("Scrollback snapshot timed out".into());
+    }
+    let code = exec_result["code"].as_i64().unwrap_or(-1);
+    let stdout = exec_result["stdout"]
+        .as_str()
+        .and_then(crate::selection::base64_decode)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let stderr = exec_result["stderr"]
+        .as_str()
+        .and_then(crate::selection::base64_decode)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    if code != 0 {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("Scrollback snapshot failed (exit {code})")
+        } else {
+            format!("Scrollback snapshot failed: {detail}")
+        });
+    }
+    let path = stdout
+        .as_deref()
+        .and_then(|s| s.lines().next())
+        .map(str::trim)
+        .filter(|p| p.contains("/hc-scrollback.") && p.ends_with("/scrollback.txt"))
+        .map(str::to_owned)
+        .ok_or_else(|| "Scrollback snapshot returned an invalid temporary path".to_owned())?;
+
+    let params = hc_proto::terminal::RunParams {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            SCROLLBACK_EDITOR_SCRIPT.into(),
+            "sh".into(),
+            path.clone(),
+            line.map(|n| n.to_string()).unwrap_or_default(),
+        ],
+        cwd,
+        on: machine.clone(),
+        rm: true,
+        keep: false,
+        no_notify: true,
+        no_parent: true,
+        env,
+        labels: BTreeMap::from([(crate::app::popup::POPUP_LABEL.into(), "1".into())]),
+        size,
+        display,
+        ..Default::default()
+    };
+
+    match client.terminal_run(params).await {
+        Ok(ran) => Ok(Outcome::Ran(ran.terminal.address, ran.terminal.created_ms)),
+        Err(err) => {
+            let cleanup_params = json!({
+                "argv": ["sh", "-c", SCROLLBACK_CLEANUP_SCRIPT, "sh", path],
+                "on": machine,
+                "timeout": SCROLLBACK_CLEANUP_TIMEOUT.as_secs_f64(),
+            });
+            let _ = client
+                .call_timeout(
+                    "machine.exec",
+                    Some(cleanup_params),
+                    SCROLLBACK_CLEANUP_TIMEOUT,
+                )
+                .await;
+            Err(format!(
+                "Scrollback editor popup failed: {err}; the request was not replayed"
+            ))
+        }
+    }
 }

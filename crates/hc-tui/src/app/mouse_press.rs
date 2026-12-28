@@ -113,12 +113,15 @@ impl App {
             self.shell_state.agent_scroll = 0;
             return;
         }
-        // Machine rows: collapse toggle (or the active endpoint's row)
-        // toggles the endpoint section; other online rows would activate
-        // the endpoint — hc-tui is single-endpoint, so the toggle case
-        // is the reachable one.
+        // Machine rows: clicking a non-Online remote's status badge opens a
+        // 15-second diagnostic toast without collapsing the section; clicking
+        // the collapse toggle, an Online badge, or the active endpoint's row
+        // toggles the endpoint section.
         if let Some(hit) = hits.machines.iter().find(|h| contains(h.rect, point)) {
             let id = hit.endpoint_id.clone();
+            if contains(hit.status_badge, point) && self.show_machine_diagnostic_notice(&id) {
+                return;
+            }
             if contains(hit.collapse_toggle, point)
                 || contains(hit.status_badge, point)
                 || id == self.projection.active_endpoint_id

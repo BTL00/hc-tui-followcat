@@ -74,6 +74,7 @@ mod reload;
 mod remote_children;
 mod reveal_focus;
 mod review_regressions;
+mod scrollback_edit;
 mod shared_rpc;
 mod shift_selection;
 mod sidebar_compact;

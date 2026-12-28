@@ -44,7 +44,10 @@ pub use graphics::{KittyFormat, KittyImage, KittyImageInfo, KittyPlacement};
 pub use hyperlinks::ViewportHyperlink;
 pub use key::{Action, Key, KeyInput, Mods, VtKeyEvent};
 pub use mouse::{MouseAction, MouseButton, MouseInput, MousePosition};
-pub use screen_text::{KITTY_UNICODE_PLACEHOLDER, ScreenTextCell, ScreenTextRow};
+pub use screen_text::{
+    KITTY_UNICODE_PLACEHOLDER, SCROLLBACK_TRUNCATION_HEADER, ScreenTextCell, ScreenTextRow,
+    ScrollbackSnapshot,
+};
 pub use text::codepoint_width;
 pub use vt::{Error, Vt};
 

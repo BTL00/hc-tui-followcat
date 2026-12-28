@@ -33,6 +33,7 @@ impl App {
             A::CopyMode => {
                 self.enter_copy_mode();
             }
+            A::EditScrollback => self.edit_focused_scrollback(),
             A::OpenNavigator => self.open_navigator_overlay(),
             A::WorkspacePicker => self.enter_workspace_picker(),
             // Workspace-level actions don't require a focused workspace to

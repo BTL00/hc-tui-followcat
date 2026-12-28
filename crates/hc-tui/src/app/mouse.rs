@@ -292,7 +292,7 @@ impl App {
             return MouseOutcome::Forwarded;
         }
         let hover_changed = if mouse.kind == MouseEventKind::Moved {
-            self.update_link_hover(mouse)
+            self.update_link_hover(mouse) | self.update_machine_badge_hover((mouse.col, mouse.row))
         } else {
             false
         };
@@ -418,6 +418,29 @@ impl App {
             || contains(hits.new_tab, point)
         {
             self.focus_adjacent_tab(dir);
+        }
+    }
+
+    /// Tracks pointer hover over inspectable (non-Online) remote machine
+    /// status badges so only hover transitions schedule a redraw.
+    fn update_machine_badge_hover(&mut self, point: (u16, u16)) -> bool {
+        let hovered = self.hit_map.machines.iter().find_map(|hit| {
+            if !contains(hit.status_badge, point) {
+                return None;
+            }
+            let endpoint = self
+                .projection
+                .endpoints
+                .iter()
+                .find(|ep| ep.endpoint_id == hit.endpoint_id)?;
+            crate::chrome::render::MachineDiagnostics::inspectable(endpoint)
+                .then(|| hit.endpoint_id.clone())
+        });
+        if self.shell_state.machine_diagnostics.hovered_badge != hovered {
+            self.shell_state.machine_diagnostics.hovered_badge = hovered;
+            true
+        } else {
+            false
         }
     }
 }

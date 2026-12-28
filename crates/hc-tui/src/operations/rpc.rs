@@ -173,6 +173,7 @@ pub(super) async fn run(
         | Action::WorktreeRecheck { .. }
         | Action::WorktreeRemove { .. } => &["machine.exec"],
         Action::RunPopup { .. } => &["terminal.run"],
+        Action::EditScrollback { .. } => &["machine.exec", "terminal.run"],
         // `terminal.put` exists on every core hc-tui runs on; the pieces
         // path is chosen further in, so a core without `put_chunks`
         // still gets the whole-file upload rather than a refusal.

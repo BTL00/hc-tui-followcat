@@ -19,6 +19,23 @@ use crate::vt::{Error, Vt};
 /// placement placeholder — rendered text treats it as blank.
 pub const KITTY_UNICODE_PLACEHOLDER: u32 = 0x10EEEE;
 
+/// Notice prepended when [`Vt::export_scrollback_tail`] omits older lines to
+/// stay within its UTF-8 byte budget.
+pub const SCROLLBACK_TRUNCATION_HEADER: &str =
+    "[hc-tui: older scrollback omitted due to size limit]";
+
+/// Plain-text tail snapshot of a VT's active screen (scrollback + viewport, or
+/// only the alternate screen when active), bounded in UTF-8 bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollbackSnapshot {
+    pub text: String,
+    pub truncated: bool,
+    pub total_lines: usize,
+    /// 1-based line number of the final populated line, suitable for jumping
+    /// an editor cursor near the latest output.
+    pub last_non_empty_line: Option<usize>,
+}
+
 /// One screen row's cell text with its soft-wrap metadata.
 #[derive(Debug, Clone)]
 pub struct ScreenTextRow {
@@ -102,6 +119,182 @@ impl Vt {
         Ok(rows)
     }
 
+    /// Export a bounded UTF-8 tail snapshot of the active screen (scrollback
+    /// plus viewport on the main screen, or only the active alternate screen
+    /// without ever switching screens).
+    ///
+    /// Soft-wrapped rows are rejoined into logical lines, trailing spaces on
+    /// each line and trailing blank viewport lines are trimmed, wide-cell
+    /// spacers and Kitty placeholder codepoints are normalized, and the
+    /// backward walk stops early so huge scrollbacks stay bounded in memory
+    /// and CPU.
+    pub fn export_scrollback_tail(&self, max_bytes: usize) -> Result<ScrollbackSnapshot, Error> {
+        let total_rows = self.total_rows()?;
+        let (cols, _) = self.size()?;
+        if total_rows == 0 || cols == 0 {
+            return Ok(ScrollbackSnapshot {
+                text: String::new(),
+                truncated: false,
+                total_lines: 0,
+                last_non_empty_line: None,
+            });
+        }
+
+        let mut rev_lines: Vec<String> = Vec::new();
+        let mut scratch: Vec<u32> = Vec::new();
+        let mut used_bytes: usize = 0;
+        let mut seen_non_empty = false;
+        let mut truncated = false;
+        let mut cursor_row = total_rows;
+
+        while cursor_row > 0 {
+            let mut parts: Vec<String> = Vec::new();
+            let mut part_bytes: usize = 0;
+            let mut hit_single_line_cap = false;
+
+            while cursor_row > 0 {
+                cursor_row -= 1;
+                let Some(y) = u32::try_from(cursor_row).ok() else {
+                    break;
+                };
+                let (seg, _soft_wrapped, wrap_continuation) =
+                    self.read_screen_row_text(y, cols, &mut scratch)?;
+                part_bytes = part_bytes.saturating_add(seg.len());
+                parts.push(seg);
+                if !wrap_continuation {
+                    break;
+                }
+                // Guard against a multi-megabyte single unwrapped line: once
+                // the tail we already collected exceeds `max_bytes`, stop
+                // walking further back.
+                if max_bytes > 0 && part_bytes > max_bytes {
+                    hit_single_line_cap = true;
+                    truncated = true;
+                    break;
+                }
+            }
+
+            let mut logical = String::with_capacity(part_bytes);
+            for seg in parts.into_iter().rev() {
+                logical.push_str(&seg);
+            }
+            let trimmed_len = logical.trim_end_matches(' ').len();
+            logical.truncate(trimmed_len);
+
+            if !seen_non_empty {
+                if logical.is_empty() {
+                    if hit_single_line_cap {
+                        // A huge all-blank wrapped row; keep scanning older rows.
+                        truncated = false;
+                    }
+                    continue;
+                }
+                seen_non_empty = true;
+            }
+
+            if max_bytes == 0 {
+                truncated = true;
+                break;
+            }
+
+            let line_cost = logical.len().saturating_add(1);
+            if used_bytes.saturating_add(line_cost) > max_bytes {
+                truncated = true;
+                if rev_lines.is_empty() {
+                    let header_cost = if max_bytes > SCROLLBACK_TRUNCATION_HEADER.len() + 1 {
+                        SCROLLBACK_TRUNCATION_HEADER.len() + 1
+                    } else {
+                        0
+                    };
+                    let suffix_cap = max_bytes.saturating_sub(header_cost).saturating_sub(1);
+                    let suffix = utf8_tail_slice(&logical, suffix_cap).to_owned();
+                    used_bytes = suffix.len().saturating_add(1);
+                    rev_lines.push(suffix);
+                }
+                break;
+            }
+
+            used_bytes = used_bytes.saturating_add(line_cost);
+            rev_lines.push(logical);
+
+            if hit_single_line_cap {
+                break;
+            }
+        }
+
+        if !seen_non_empty || max_bytes == 0 {
+            return Ok(ScrollbackSnapshot {
+                text: String::new(),
+                truncated,
+                total_lines: 0,
+                last_non_empty_line: None,
+            });
+        }
+
+        let header_cost = SCROLLBACK_TRUNCATION_HEADER.len() + 1;
+        let include_header = truncated && max_bytes >= header_cost;
+        if include_header {
+            while rev_lines.len() > 1 && used_bytes.saturating_add(header_cost) > max_bytes {
+                if let Some(dropped) = rev_lines.pop() {
+                    used_bytes = used_bytes.saturating_sub(dropped.len().saturating_add(1));
+                }
+            }
+            if rev_lines.len() == 1 && used_bytes.saturating_add(header_cost) > max_bytes {
+                let suffix_cap = max_bytes.saturating_sub(header_cost).saturating_sub(1);
+                let trimmed = utf8_tail_slice(&rev_lines[0], suffix_cap).to_owned();
+                used_bytes = trimmed.len().saturating_add(1);
+                rev_lines[0] = trimmed;
+            }
+        }
+
+        let cap = used_bytes.saturating_add(if include_header { header_cost } else { 0 });
+        let mut text = String::with_capacity(cap);
+        let mut total_lines = 0usize;
+        if include_header {
+            text.push_str(SCROLLBACK_TRUNCATION_HEADER);
+            text.push('\n');
+            total_lines += 1;
+        }
+        for line in rev_lines.into_iter().rev() {
+            text.push_str(&line);
+            text.push('\n');
+            total_lines += 1;
+        }
+        Ok(ScrollbackSnapshot {
+            text,
+            truncated,
+            total_lines,
+            last_non_empty_line: (total_lines > 0).then_some(total_lines),
+        })
+    }
+
+    fn read_screen_row_text(
+        &self,
+        y: u32,
+        cols: u16,
+        scratch: &mut Vec<u32>,
+    ) -> Result<(String, bool, bool), Error> {
+        let mut grid_ref = self.grid_ref(screen_point(0, y))?;
+        let (soft_wrapped, wrap_continuation) = grid_ref_wrap_state(&grid_ref)?;
+        let mut text = String::with_capacity(usize::from(cols));
+        for x in 0..cols {
+            grid_ref.x = x;
+            let wide = grid_ref_wide(&grid_ref)?;
+            if matches!(wide, Wide::SpacerTail | Wide::SpacerHead) {
+                continue;
+            }
+            grid_ref_graphemes_into(&grid_ref, scratch)?;
+            if scratch.is_empty() || scratch[0] == KITTY_UNICODE_PLACEHOLDER {
+                text.push(' ');
+            } else {
+                for &cp in scratch.iter() {
+                    text.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            }
+        }
+        Ok((text, soft_wrapped, wrap_continuation))
+    }
+
     fn grid_ref(&self, point: ffi::Point) -> Result<ffi::GridRef, Error> {
         let mut grid_ref = ffi::GridRef {
             size: mem::size_of::<ffi::GridRef>(),
@@ -119,16 +312,23 @@ impl Vt {
 }
 
 pub(crate) fn grid_ref_graphemes(grid_ref: &ffi::GridRef) -> Result<Vec<u32>, Error> {
+    let mut buffer = Vec::new();
+    grid_ref_graphemes_into(grid_ref, &mut buffer)?;
+    Ok(buffer)
+}
+
+fn grid_ref_graphemes_into(grid_ref: &ffi::GridRef, buffer: &mut Vec<u32>) -> Result<(), Error> {
+    buffer.clear();
     let mut required = 0usize;
     let result =
         unsafe { ffi::ghostty_grid_ref_graphemes(grid_ref, ptr::null_mut(), 0, &mut required) };
     if result != ffi::OUT_OF_SPACE {
         ok(result)?;
     }
-    let mut buffer = vec![0u32; required];
     if required == 0 {
-        return Ok(buffer);
+        return Ok(());
     }
+    buffer.resize(required, 0);
     unsafe {
         ok(ffi::ghostty_grid_ref_graphemes(
             grid_ref,
@@ -138,7 +338,19 @@ pub(crate) fn grid_ref_graphemes(grid_ref: &ffi::GridRef) -> Result<Vec<u32>, Er
         ))?;
     }
     buffer.truncate(required);
-    Ok(buffer)
+    Ok(())
+}
+
+/// Returns the longest UTF-8 suffix of `s` whose byte length is at most `max_bytes`.
+fn utf8_tail_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 fn grid_ref_wide(grid_ref: &ffi::GridRef) -> Result<Wide, Error> {
@@ -223,5 +435,84 @@ mod tests {
         assert!(rows.is_empty());
         let rows = vt.screen_text_rows_range(0, usize::MAX).unwrap();
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn export_scrollback_tail_unwraps_soft_wraps_and_trims_trailing_blanks() {
+        let mut vt = Vt::new(6, 5, 4096);
+        vt.feed(b"first\r\n\r\nabcdefghij\r\nlast");
+        let snap = vt.export_scrollback_tail(4096).unwrap();
+        assert!(!snap.truncated);
+        assert_eq!(snap.text, "first\n\nabcdefghij\nlast\n");
+        assert_eq!(snap.total_lines, 4);
+        assert_eq!(snap.last_non_empty_line, Some(4));
+    }
+
+    #[test]
+    fn export_scrollback_tail_handles_wide_chars_and_blank_screen() {
+        let empty = Vt::new(10, 4, 1024);
+        let snap = empty.export_scrollback_tail(1024).unwrap();
+        assert!(!snap.truncated);
+        assert!(snap.text.is_empty());
+        assert_eq!(snap.total_lines, 0);
+        assert_eq!(snap.last_non_empty_line, None);
+
+        let mut wide = Vt::new(8, 3, 1024);
+        wide.feed("你好世界ab".as_bytes());
+        let snap = wide.export_scrollback_tail(1024).unwrap();
+        assert!(!snap.truncated);
+        assert_eq!(snap.text, "你好世界ab\n");
+        assert_eq!(snap.last_non_empty_line, Some(1));
+    }
+
+    #[test]
+    fn export_scrollback_tail_truncates_to_budget_with_header_and_complete_lines() {
+        let mut vt = Vt::new(40, 4, 65536);
+        for i in 0..40 {
+            vt.feed(format!("line-{i:02}-payload\r\n").as_bytes());
+        }
+        let max_bytes = 140;
+        let snap = vt.export_scrollback_tail(max_bytes).unwrap();
+        assert!(snap.truncated);
+        assert!(
+            snap.text.len() <= max_bytes,
+            "exported {} > {max_bytes}",
+            snap.text.len()
+        );
+        assert!(snap.text.starts_with(SCROLLBACK_TRUNCATION_HEADER));
+        assert!(snap.text.ends_with("line-39-payload\n"));
+        assert!(!snap.text.contains("line-00-payload"));
+        assert_eq!(snap.last_non_empty_line, Some(snap.total_lines));
+    }
+
+    #[test]
+    fn export_scrollback_tail_bounds_single_huge_unwrapped_utf8_line() {
+        let mut vt = Vt::new(10, 4, 65536);
+        let repeated = "汉".repeat(120);
+        vt.feed(repeated.as_bytes());
+        let max_bytes = 100;
+        let snap = vt.export_scrollback_tail(max_bytes).unwrap();
+        assert!(snap.truncated);
+        assert!(snap.text.len() <= max_bytes);
+        assert!(snap.text.starts_with(SCROLLBACK_TRUNCATION_HEADER));
+        assert!(snap.text.ends_with("汉\n"));
+    }
+
+    #[test]
+    fn export_scrollback_tail_reads_alt_screen_without_switching() {
+        let mut vt = Vt::new(20, 3, 4096);
+        vt.feed(b"main-line-1\r\nmain-line-2\r\n");
+        vt.feed(b"\x1b[?1049h\x1b[Halt-only-content");
+        assert!(vt.alt_screen().unwrap());
+
+        let snap = vt.export_scrollback_tail(4096).unwrap();
+        assert!(
+            vt.alt_screen().unwrap(),
+            "export must never switch VT screen"
+        );
+        assert!(!snap.truncated);
+        assert_eq!(snap.text, "alt-only-content\n");
+        assert!(!snap.text.contains("main-line-1"));
+        assert_eq!(snap.last_non_empty_line, Some(1));
     }
 }

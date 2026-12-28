@@ -2,7 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+};
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) use super::version_badge::UpdateBadge;
@@ -112,23 +116,46 @@ pub(crate) struct ShellHitMap {
     pub extra: super::extra_hits::ExtraHits,
 }
 
-/// Diagnostics shown on endpoint rows. hc-tui has no saved-endpoint auth
-/// catalog, so the auth badge never applies and `badge_style` is the base.
+/// Diagnostics shown on sidebar machine rows: narrow `! auth` fallback for
+/// confirmed `needs_login` remotes and pointer-hover emphasis on inspectable
+/// (non-Online) machine status badges.
 #[derive(Default)]
-pub(crate) struct MachineDiagnostics;
+pub(crate) struct MachineDiagnostics {
+    /// Remote endpoint whose status badge is currently hovered by the pointer.
+    pub hovered_badge: Option<ClientEndpointId>,
+}
 
 impl MachineDiagnostics {
-    pub(crate) fn required_for(&self, _endpoint: &ClientShellEndpoint) -> bool {
-        false
+    /// True when the remote machine is confirmed to need authentication
+    /// (`EndpointDetail::NeedsLogin`). Used as the narrow-sidebar `! auth`
+    /// fallback when the full `! needs login` badge does not fit.
+    pub(crate) fn required_for(&self, endpoint: &ClientShellEndpoint) -> bool {
+        !endpoint.endpoint_id.is_local()
+            && matches!(
+                endpoint.detail,
+                Some(super::snapshot::EndpointDetail::NeedsLogin)
+            )
+    }
+
+    /// True when clicking this machine's status badge opens a diagnostic
+    /// toast rather than collapsing the section.
+    pub(crate) fn inspectable(endpoint: &ClientShellEndpoint) -> bool {
+        !endpoint.endpoint_id.is_local()
+            && endpoint.status != super::snapshot::ClientEndpointStatus::Online
     }
 
     pub(crate) fn badge_style(
         &self,
-        _endpoint: &ClientShellEndpoint,
+        endpoint: &ClientShellEndpoint,
         _palette: &Palette,
         style: Style,
     ) -> Style {
-        style
+        if Self::inspectable(endpoint) && self.hovered_badge.as_ref() == Some(&endpoint.endpoint_id)
+        {
+            style.add_modifier(Modifier::REVERSED)
+        } else {
+            style
+        }
     }
 }
 

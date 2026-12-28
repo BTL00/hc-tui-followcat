@@ -165,7 +165,7 @@ pub(super) fn with_render_state<R>(
     update_badge: UpdateBadge<'_>,
     f: impl FnOnce(ShellRenderState<'_>) -> R,
 ) -> R {
-    let diag = super::render::MachineDiagnostics;
+    let diag = super::render::MachineDiagnostics::default();
     let (collapsed_groups, remote_groups) = (HashSet::new(), HashMap::new());
     let (mut ag_scroll, mut tab_scroll) = (0, 0);
     let (mut rw, mut rt, mut ra, mut rn) = (false, false, false, false);

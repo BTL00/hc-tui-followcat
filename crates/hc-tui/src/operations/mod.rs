@@ -162,6 +162,18 @@ pub enum Action {
     RunPopup {
         params: RunParams,
     },
+    /// Write a bounded scrollback snapshot to a private (`0600`) temp file on
+    /// `machine` via `machine.exec` stdin (`input`) and open an ephemeral
+    /// editor popup with a shell `trap` cleanup wrapper.
+    EditScrollback {
+        content: Vec<u8>,
+        line: Option<u32>,
+        cwd: Option<String>,
+        machine: Option<String>,
+        env: BTreeMap<String, String>,
+        size: Option<hc_proto::terminal::InitialSize>,
+        display: Option<hc_proto::terminal::Display>,
+    },
     /// Peek keep-as-tab: label the terminal into a fresh tab of the space,
     /// CAS the layout, then `terminal.keep keep=true` — herdr-app's
     /// `terminal.keep` from the peek bar (Apache-2.0 semantics). With a

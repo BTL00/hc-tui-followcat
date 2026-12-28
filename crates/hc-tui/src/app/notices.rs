@@ -59,13 +59,18 @@ impl App {
         if self.notice.as_ref().is_some_and(|n| n.body == body) {
             return;
         }
+        self.show_notice_for(title, body, Duration::from_secs(3));
+    }
+
+    pub(super) fn show_notice_for(&mut self, title: &str, body: &str, ttl: Duration) {
+        let now = Instant::now();
         self.notice = Some(Notice {
             title: title.into(),
             body: body.into(),
-            deadline: Instant::now() + Duration::from_secs(3),
+            deadline: now + ttl,
             update: false,
         });
-        self.sched.mark_dirty(Instant::now());
+        self.sched.mark_dirty(now);
     }
 
     /// The newer release the passive UI (badge, dot, modebar, toast)

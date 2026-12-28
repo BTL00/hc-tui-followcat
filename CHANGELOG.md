@@ -6,6 +6,17 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Implement `edit_scrollback` (`prefix+e`): exports a bounded 1 MiB UTF-8 tail snapshot of the focused pane (unwrapping soft-wrapped lines, trimming trailing blank viewport rows, and reading the alternate screen safely without switching) via `machine.exec` stdin into a private `0700`/`0600` temporary file on the pane's machine, opens `$VISUAL`/`$EDITOR` in an ephemeral 90% popup positioned near the last populated line, and removes the temporary directory via a shell `trap` wrapper on exit or early dismissal.
+- Sidebar machine diagnostics: narrow sidebars fall back from `! needs login` to `! auth` for confirmed auth-required remotes, hovering over non-Online machine status badges emphasizes them, and clicking a non-Online remote's status badge opens a 15-second diagnostic toast with sanitized state/reason (`MachineView.why`) and an actionable hint (without collapsing the section or giving SSH login advice to Herdr Network / `--via` peers).
+
+### Fixed
+
+- Prevent rapid unbracketed character-by-character pastes from tripping `Pending terminal input exceeded the bounded queue` by bounding consecutive keyboard-input drain turns, adding bounded 50 ms admission control when the active pane's input queue is near full, and honoring `try_send` overflow when completing image-paste suppression.
+- Safely re-assert host terminal input modes (bracketed paste, focus reporting, mouse tracking, and Kitty keyboard protocol using non-stacking `CSI =<flags>;1u` instead of repeated pushes) on host `Resize` and `Focus(true)` without re-entering the alternate screen.
+- Move host terminal writes onto a single-owner asynchronous OS writer thread (`HostOut`) with single-frame backpressure in the draw scheduler, bounded control queues, decoupled tiled-geometry syncing, accurate OSC 52 copy-feedback reporting, and a bounded shutdown teardown budget so raw mode is always restored even if the host terminal stops reading stdout.
+
 ## 0.1.62 — 2026-12-28
 
 ### Added

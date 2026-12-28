@@ -46,13 +46,16 @@ pub(super) fn render_endpoint_row(
         super::endpoints::endpoint_badge(endpoint, palette);
     let badge = format!("{badge_glyph} {badge_word}");
     // A down state shows only where it fits beside the
-    // label; without it the row keeps the reference layout.
+    // label; when `! needs login` is too wide, confirmed auth-required
+    // remotes fall back to `! auth` before degrading to `! error`.
     let detailed = endpoint.detail.is_some()
         && display_width(&badge).saturating_add(MIN_LABEL_WIDTH) <= rect.width;
-    let (signal, color) = if auth.required_for(endpoint) {
-        ("! auth".to_owned(), color)
-    } else if detailed {
+    let narrow_auth = auth.required_for(endpoint)
+        && display_width("! auth").saturating_add(MIN_LABEL_WIDTH) <= rect.width;
+    let (signal, color) = if detailed {
         (badge, badge_color)
+    } else if narrow_auth {
+        ("! auth".to_owned(), color)
     } else if endpoint.status == ClientEndpointStatus::Attention {
         ("! error".to_owned(), color)
     } else if endpoint.endpoint_id.is_local() {

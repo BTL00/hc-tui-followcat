@@ -132,7 +132,7 @@ impl App {
     /// True while hc-tui's own stream and rpc links to the core are up. When
     /// either is down the projection reads every remote as reconnecting or
     /// attention, so no remote's state says it needs a login.
-    fn core_link_online(&self) -> bool {
+    pub(super) fn core_link_online(&self) -> bool {
         use crate::project::cache::{rpc_offline, stream_offline};
         self.core_drift.is_none() && !stream_offline(&self.view) && !rpc_offline(&self.view)
     }
@@ -335,7 +335,7 @@ impl App {
         Some(format!("network: {}", parts.join(" · ")))
     }
 
-    fn selected_machine_detail_line(&self, id: &ClientEndpointId) -> Option<String> {
+    pub(super) fn selected_machine_detail_line(&self, id: &ClientEndpointId) -> Option<String> {
         let ClientEndpointId::Remote(name) = id else {
             return None;
         };

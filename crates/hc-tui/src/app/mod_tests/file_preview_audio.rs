@@ -466,3 +466,155 @@ async fn ctrl_click_local_mp3_decodes_mpeg_frames_and_cleans_up() {
     app.file_preview = None;
     assert!(!pcm_path.exists());
 }
+
+fn encode_test_aiff(sample_rate: u32, frames: usize) -> Vec<u8> {
+    let ssnd_data_len = frames * 2;
+    let ssnd_chunk_size = 8 + ssnd_data_len;
+    let form_size = 4 + (8 + 18) + (8 + ssnd_chunk_size);
+    let mut out = Vec::with_capacity(8 + form_size);
+    out.extend_from_slice(b"FORM");
+    out.extend_from_slice(&(form_size as u32).to_be_bytes());
+    out.extend_from_slice(b"AIFF");
+    // COMM chunk (18 bytes): 1 ch, frames, 16-bit, 80-bit extended sample rate.
+    out.extend_from_slice(b"COMM");
+    out.extend_from_slice(&18u32.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(frames as u32).to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    let exp = 16383u16 + (31 - sample_rate.leading_zeros()) as u16;
+    let mantissa = u64::from(sample_rate) << (32 + sample_rate.leading_zeros());
+    out.extend_from_slice(&exp.to_be_bytes());
+    out.extend_from_slice(&mantissa.to_be_bytes());
+    // SSND chunk: 8-byte offset/blockSize header + 16-bit big-endian PCM.
+    out.extend_from_slice(b"SSND");
+    out.extend_from_slice(&(ssnd_chunk_size as u32).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for i in 0..frames {
+        let sample = if i % 2 == 0 { 8000i16 } else { -8000i16 };
+        out.extend_from_slice(&sample.to_be_bytes());
+    }
+    out
+}
+
+fn encode_test_caf(sample_rate: f64, frames: usize) -> Vec<u8> {
+    let pcm_bytes = frames * 2;
+    let mut out = Vec::with_capacity(64 + pcm_bytes);
+    out.extend_from_slice(b"caff");
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // desc chunk (32 bytes): lpcm, big-endian 16-bit signed mono.
+    out.extend_from_slice(b"desc");
+    out.extend_from_slice(&32i64.to_be_bytes());
+    out.extend_from_slice(&sample_rate.to_be_bytes());
+    out.extend_from_slice(b"lpcm");
+    out.extend_from_slice(&0u32.to_be_bytes()); // flags: big-endian integer
+    out.extend_from_slice(&2u32.to_be_bytes()); // bytes per packet
+    out.extend_from_slice(&1u32.to_be_bytes()); // frames per packet
+    out.extend_from_slice(&1u32.to_be_bytes()); // channels per frame
+    out.extend_from_slice(&16u32.to_be_bytes()); // bits per channel
+    // data chunk: 4-byte edit count + 16-bit big-endian PCM.
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&((4 + pcm_bytes) as i64).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for i in 0..frames {
+        let sample = if i % 2 == 0 { 6000i16 } else { -6000i16 };
+        out.extend_from_slice(&sample.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn decode_audio_bytes_supports_m4a_aac_aiff_caf_mka_and_explains_opus() {
+    use crate::app::file_preview_audio_decode::decode_audio_bytes;
+    use crate::selection::base64_decode;
+
+    // Bitexact 30 ms mono AAC-LC fixtures (ADTS `.aac` and ISO MP4 `.m4a`).
+    const TEST_AAC_B64: &str =
+        "//FQQAOf/N4CAExhdmM2Mi4xMS4xMDAAAjBADv/xUEABf/wBGCAH//FQQAF//AEYIAc=";
+    const TEST_M4A_B64: &str = concat!(
+        "AAAAHGZ0eXBNNEEgAAACAE00QSBpc29taXNvMgAAAuJtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPo",
+        "AAAAHgABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACMXRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAA",
+        "AAAAHgAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAA",
+        "AAAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAAB4AAAQAAAEAAAAAAaltZGlhAAAAIG1kaGQAAAAA",
+        "AAAAAAAAAAAAAKxEAAAJK1XEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFu",
+        "ZGxlcgAAAAFUbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJs",
+        "IAAAAAEAAAEYc3RibAAAAGpzdHNkAAAAAAAAAAEAAABabXA0YQAAAAAAAAABAAAAAAAAAAAAAQAQAAAA",
+        "AKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAD6AAAARBwWAgIAFEghW5QAGgICAAQIA",
+        "AAAgc3R0cwAAAAAAAAACAAAAAgAABAAAAAABAAABKwAAABxzdHNjAAAAAAAAAAEAAAABAAAAAwAAAAEA",
+        "AAAgc3RzegAAAAAAAAAAAAAAAwAAABUAAAAEAAAABAAAABRzdGNvAAAAAAAAAAEAAAMOAAAAGnNncGQB",
+        "AAAAcm9sbAAAAAIAAAAB//8AAAAcc2JncAAAAAByb2xsAAAAAQAAAAMAAAABAAAAPXVkdGEAAAA1bWV0",
+        "YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAIaWxzdAAAAAhmcmVlAAAAJW1k",
+        "YXTeAgBMYXZjNjIuMTEuMTAwAAIwQA4BGCAHARggBw==",
+    );
+    // Bitexact 30 ms mono AAC-LC Matroska `.mka` fixture.
+    const TEST_MKA_B64: &str = concat!(
+        "GkXfo6NChoEBQveBAULygQRC84EIQoKIbWF0cm9za2FCh4EEQoWBAhhTgGcBAAAAAAAB3BFNm3TAv4Q3",
+        "E8GrTbuLU6uEFUmpZlOsgaFNu4tTq4QWVK5rU6yBzE27jFOrhBJUw2dTrIIBK027jFOrhBxTu2tTrIIB",
+        "wOwBAAAAAAAAUwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFUmpZqa/hMIkqboq17GDD0JATYCETGF2ZldB",
+        "hExhdmZEiYhASoAAAAAAABZUrmvav4R+fickrgEAAAAAAABL14EBc8WIAAAAAAAAAAGcgQAitZyDdW5k",
+        "iIEAhoVBX0FBQ1aqhAFiTvODgQLhkZ+BAbWIQOWIgAAAAABiZIEgVe6BAGOihRIIVuUAElTDZ9O/hOQO",
+        "O25zc8pjwItjxYgAAAAAAAAAAWfIlUWjh0VOQ09ERVJEh4hMYXZjIGFhY2fIoUWjiERVUkFUSU9ORIeT",
+        "MDA6MDA6MDAuMDUzMDAwMDAwAB9DtnW4v4TfAuAK54EAo5mBAACA3gIATGF2YzYyLjExLjEwMAACMEAO",
+        "o4iBABeAARggB6OIgQAugAEYIAccU7trl7+EJrJ8x7uPs4EAt4r3gQHxggGD8IEJ",
+    );
+    // Bitexact 20 ms mono Opus `.webm` fixture (verifies clear unsupported-Opus message).
+    const TEST_WEBM_OPUS_B64: &str = concat!(
+        "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwEAAAAAAAHGEU2bdLpNu4tTq4QV",
+        "SalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEwTbuMU6uEHFO7a1OsggGw7AEAAAAAAABZ",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiEA8",
+        "AAAAAAAAFlSua+WuAQAAAAAAAFzXgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhkFfT1BVU1aqg2Mu",
+        "oFa7hATEtACDgQLhkZ+BAbWIQOdwAAAAAABiZIEQY6KTT3B1c0hlYWQBATgBgLsAAAAAABJUw2fRc3PO",
+        "Y8CLY8WIAAAAAAAAAAFnyJlFo4dFTkNPREVSRIeMTGF2YyBsaWJvcHVzZ8ihRaOIRFVSQVRJT05Eh5Mw",
+        "MDowMDowMC4wMjgwMDAwMDAAH0O2daXngQCji4EAAIAIC+S5oLyEoJOhioEAFQAIB8azDsZ1ooQAzf5g",
+        "HFO7a5G7j7OBALeK94EB8YIBhvCBAw==",
+    );
+
+    let m4a = base64_decode(TEST_M4A_B64).unwrap();
+    let decoded_m4a = decode_audio_bytes(m4a.clone(), m4a.len(), Some("m4a")).expect("decode m4a");
+    assert_eq!(decoded_m4a.format_label, "M4A");
+    assert_eq!(decoded_m4a.sample_rate, 44_100);
+    assert_eq!(decoded_m4a.channels, 1);
+    assert!(decoded_m4a.pcm_bytes > 0);
+    drop(decoded_m4a);
+
+    let aac = base64_decode(TEST_AAC_B64).unwrap();
+    let decoded_aac = decode_audio_bytes(aac.clone(), aac.len(), Some("aac")).expect("decode aac");
+    assert_eq!(decoded_aac.format_label, "AAC");
+    assert_eq!(decoded_aac.sample_rate, 44_100);
+    assert!(decoded_aac.pcm_bytes > 0);
+    drop(decoded_aac);
+
+    let aiff = encode_test_aiff(44_100, 1024);
+    let decoded_aiff =
+        decode_audio_bytes(aiff.clone(), aiff.len(), Some("aiff")).expect("decode aiff");
+    assert_eq!(decoded_aiff.format_label, "AIFF");
+    assert_eq!(decoded_aiff.sample_rate, 44_100);
+    assert!(decoded_aiff.pcm_bytes > 0);
+    drop(decoded_aiff);
+
+    let caf = encode_test_caf(44_100.0, 1024);
+    let decoded_caf = decode_audio_bytes(caf.clone(), caf.len(), Some("caf")).expect("decode caf");
+    assert_eq!(decoded_caf.format_label, "CAF");
+    assert_eq!(decoded_caf.sample_rate, 44_100);
+    assert!(decoded_caf.pcm_bytes > 0);
+    drop(decoded_caf);
+
+    let mka = base64_decode(TEST_MKA_B64).unwrap();
+    let decoded_mka = decode_audio_bytes(mka.clone(), mka.len(), Some("mka")).expect("decode mka");
+    assert_eq!(decoded_mka.format_label, "MKA");
+    assert_eq!(decoded_mka.sample_rate, 44_100);
+    assert!(decoded_mka.pcm_bytes > 0);
+    drop(decoded_mka);
+
+    let webm_opus = base64_decode(TEST_WEBM_OPUS_B64).unwrap();
+    let opus_err = decode_audio_bytes(webm_opus.clone(), webm_opus.len(), Some("webm"))
+        .expect_err("Opus in WebM should report unsupported codec cleanly");
+    assert!(
+        opus_err.contains("Opus audio is not supported"),
+        "unexpected error: {opus_err}"
+    );
+}

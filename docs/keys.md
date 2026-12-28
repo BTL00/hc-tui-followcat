@@ -179,17 +179,19 @@ connected to a local core's own machine), so remote machines and `--remote` sess
 remote file without copying it to the client host. Target lines and ranges (`:start-end`,
 `#Lstart-Lend`) auto-scroll into view and highlight in the gutter and body.
 
-Raster image links (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`) also open in the preview
+Raster image links (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.ico`, `.tif`, `.tiff`,
+`.tga`, `.qoi`, `.pbm`, `.pgm`, `.ppm`, `.pam`, `.pnm`) also open in the preview
 modal (read locally on a local core or streamed up to 7 MiB via `machine.exec` on remote
 machines), showing image format, dimensions, and size. Unless `[terminal] kitty_graphics = false`,
 when the host terminal's startup kitty-graphics probe resolves positive, images render at full
 resolution via Kitty graphics centered inside the modal; otherwise they render with a 24-bit
 TrueColor Unicode half-block fallback.
 
-Audio links (`.mp3`, `.wav`, `.ogg`, `.flac`) decode in pure Rust (read locally up to 64 MiB or
-fetched in chunks up to 24 MiB via `machine.exec` on remote machines), displaying format, sample
-rate, channel layout, duration, size, a live waveform, and a clickable progress bar. Playback uses
-the client host's available audio backend (`pw-play`, `paplay`, `ffplay`, `play`, or `aplay` on
+Audio links (`.mp3`, `.mp2`, `.mp1`, `.wav`, `.aif`, `.aiff`, `.caf`, `.ogg`, `.oga`, `.flac`,
+`.m4a` AAC-LC/ALAC, `.aac`, and non-Opus `.mka`/`.webm`) decode in pure Rust (read locally up to
+64 MiB or fetched in chunks up to 24 MiB via `machine.exec` on remote machines), displaying format,
+sample rate, channel layout, duration, size, a live waveform, and a clickable progress bar. Playback
+uses the client host's available audio backend (`pw-play`, `paplay`, `ffplay`, `play`, or `aplay` on
 Linux; `afplay` on macOS) and stops immediately when the modal closes.
 
 HTML links (`.html`, `.htm`, up to 64 MiB locally or fetched in chunks up to 48 MiB via

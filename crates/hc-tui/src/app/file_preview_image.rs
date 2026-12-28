@@ -1,5 +1,5 @@
 //! Cross-machine raster image loading and bounded decoding for the Quick
-//! Preview modal (PNG, JPEG, GIF, WebP, BMP).
+//! Preview modal (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, TGA, QOI, PNM).
 
 use std::io::{Cursor, Read};
 use std::time::Duration;
@@ -9,6 +9,7 @@ use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
 use serde_json::json;
 
+use super::file_preview_audio_decode::path_extension;
 use super::file_preview_worker::{
     LoadedPreview, PreviewContent, ReadError, ReadRequest, is_method_unavailable,
 };
@@ -182,11 +183,12 @@ fn load_local_image_sync(resolved: &str, home: Option<String>) -> Result<LoadedP
             ),
         });
     }
-    let image = decode_image_bytes(&bytes, bytes.len()).map_err(|msg| ReadError {
-        resolved_path: resolved.to_owned(),
-        home: home.clone(),
-        message: msg,
-    })?;
+    let image = decode_image_bytes_with_hint(&bytes, bytes.len(), path_extension(resolved))
+        .map_err(|msg| ReadError {
+            resolved_path: resolved.to_owned(),
+            home: home.clone(),
+            message: msg,
+        })?;
     Ok(LoadedPreview {
         resolved_path: resolved.to_owned(),
         home,
@@ -334,11 +336,14 @@ fn parse_exec_image_payload(
         .unwrap_or(fallback_path);
     let body = &bytes[nl + 1..];
     let file_bytes = total_bytes.max(body.len());
-    let image = decode_image_bytes(body, file_bytes).map_err(|msg| ReadError {
-        resolved_path: path.to_owned(),
-        home: home.clone(),
-        message: msg,
-    })?;
+    let image =
+        decode_image_bytes_with_hint(body, file_bytes, path_extension(path)).map_err(|msg| {
+            ReadError {
+                resolved_path: path.to_owned(),
+                home: home.clone(),
+                message: msg,
+            }
+        })?;
     Ok(LoadedPreview {
         resolved_path: path.to_owned(),
         home,
@@ -347,15 +352,34 @@ fn parse_exec_image_payload(
 }
 
 pub(super) fn decode_image_bytes(bytes: &[u8], file_bytes: usize) -> Result<LoadedImage, String> {
+    decode_image_bytes_with_hint(bytes, file_bytes, None)
+}
+
+pub(super) fn decode_image_bytes_with_hint(
+    bytes: &[u8],
+    file_bytes: usize,
+    hint_ext: Option<&str>,
+) -> Result<LoadedImage, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("Failed to read image header: {err}"))?;
+    if reader.format().is_none()
+        && let Some(ext) = hint_ext
+        && let Some(fmt) = ImageFormat::from_extension(ext)
+    {
+        reader.set_format(fmt);
+    }
     let format_label = match reader.format() {
         Some(ImageFormat::Png) => "PNG",
         Some(ImageFormat::Jpeg) => "JPG",
         Some(ImageFormat::Gif) => "GIF",
         Some(ImageFormat::WebP) => "WEBP",
         Some(ImageFormat::Bmp) => "BMP",
+        Some(ImageFormat::Ico) => "ICO",
+        Some(ImageFormat::Tiff) => "TIFF",
+        Some(ImageFormat::Tga) => "TGA",
+        Some(ImageFormat::Qoi) => "QOI",
+        Some(ImageFormat::Pnm) => "PNM",
         _ => return Err("Unsupported or corrupted image file".into()),
     };
     let mut limits = Limits::default();

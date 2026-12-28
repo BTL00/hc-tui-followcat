@@ -1031,3 +1031,29 @@ async fn preview_soft_wraps_long_lines_to_modal_width_and_toggles_with_w() {
         "toggling wrap back on should show wrapped tail again:\n{rewrapped}"
     );
 }
+
+#[test]
+fn decode_image_bytes_handles_extended_pure_rust_formats_and_tga_hint() {
+    use crate::app::file_preview_image::decode_image_bytes_with_hint;
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([40, 120, 220, 255])));
+    for (fmt, ext, expected_label) in [
+        (ImageFormat::WebP, "webp", "WEBP"),
+        (ImageFormat::Ico, "ico", "ICO"),
+        (ImageFormat::Tiff, "tiff", "TIFF"),
+        (ImageFormat::Tga, "tga", "TGA"),
+        (ImageFormat::Qoi, "qoi", "QOI"),
+        (ImageFormat::Pnm, "ppm", "PNM"),
+    ] {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt)
+            .unwrap_or_else(|e| panic!("encode {ext}: {e}"));
+        let bytes = buf.into_inner();
+        let decoded = decode_image_bytes_with_hint(&bytes, bytes.len(), Some(ext))
+            .unwrap_or_else(|e| panic!("decode {ext}: {e}"));
+        assert_eq!(decoded.format_label, expected_label, "ext={ext}");
+        assert_eq!((decoded.orig_width, decoded.orig_height), (4, 4));
+    }
+}

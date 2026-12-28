@@ -6,6 +6,10 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- hc-tui only: expanded pure-Rust Quick Preview media support with zero C dependencies — audio now decodes `.m4a` (AAC-LC/ALAC), `.aac` (ADTS), `.aif`/`.aiff`, `.caf`, `.mp2`/`.mp1`, `.oga`, ADPCM WAV, and non-Opus `.mka`/`.webm` (with smart decodable-track selection and an explicit Opus diagnostic), and images now decode `.ico`, `.tif`/`.tiff`, `.tga`, `.qoi`, and `.pnm` (`.pbm`/`.pgm`/`.ppm`/`.pam`).
+
 ## 0.1.60 — 2026-12-27
 
 ### Added

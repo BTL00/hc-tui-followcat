@@ -77,7 +77,20 @@ fn parse_file_uri_handles_fragments_colons_encoding_and_rejects_remote_hosts() {
     );
     assert!(is_image_path("/tmp/photo.JPG"));
     assert!(is_image_path("diagram.webp"));
+    assert!(is_image_path("favicon.ico"));
+    assert!(is_image_path("scan.TIFF"));
+    assert!(is_image_path("texture.tga"));
+    assert!(is_image_path("sprite.qoi"));
+    assert!(is_image_path("frame.ppm"));
     assert!(!is_image_path("src/main.rs"));
+    assert_eq!(
+        parse_plain_file_token("favicon.ico").map(|l| l.path),
+        Some("favicon.ico".into())
+    );
+    assert_eq!(
+        parse_plain_file_token("texture.tga").map(|l| l.path),
+        Some("texture.tga".into())
+    );
 }
 
 #[test]
@@ -274,9 +287,18 @@ fn expand_opener_argv_substitutes_all_placeholders() {
 #[test]
 fn detects_audio_paths_and_bare_filenames() {
     assert!(is_audio_path("track.mp3"));
+    assert!(is_audio_path("layer2.mp2"));
     assert!(is_audio_path("/tmp/voice_note.WAV"));
     assert!(is_audio_path("assets/theme.ogg"));
+    assert!(is_audio_path("assets/theme.oga"));
     assert!(is_audio_path("music/mix.flac"));
+    assert!(is_audio_path("bgm/cue.m4a"));
+    assert!(is_audio_path("bgm/raw.AAC"));
+    assert!(is_audio_path("sfx/hit.aiff"));
+    assert!(is_audio_path("sfx/hit.aif"));
+    assert!(is_audio_path("sfx/hit.caf"));
+    assert!(is_audio_path("sfx/stream.mka"));
+    assert!(is_audio_path("sfx/clip.webm"));
     assert!(!is_audio_path(".mp3"));
     assert!(!is_audio_path("photo.png"));
     assert!(!is_audio_path("notes.txt"));
@@ -285,6 +307,10 @@ fn detects_audio_paths_and_bare_filenames() {
     assert_eq!(bare.path, "alert.wav");
     let mp3 = parse_plain_file_token("cue.mp3").expect("bare mp3");
     assert_eq!(mp3.path, "cue.mp3");
+    let m4a = parse_plain_file_token("theme.m4a").expect("bare m4a");
+    assert_eq!(m4a.path, "theme.m4a");
+    let webm = parse_plain_file_token("clip.webm").expect("bare webm");
+    assert_eq!(webm.path, "clip.webm");
 }
 
 #[test]

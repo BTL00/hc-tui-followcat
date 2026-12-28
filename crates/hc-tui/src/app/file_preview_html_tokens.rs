@@ -34,6 +34,8 @@ pub(super) fn parse_image_src(src: &str) -> Option<ParsedImageSource> {
             "gif" => "GIF",
             "webp" => "WEBP",
             "bmp" => "BMP",
+            "x-icon" | "vnd.microsoft.icon" | "ico" => "ICO",
+            "tiff" | "tif" => "TIFF",
             _ => return None,
         };
         let compact: Cow<'_, str> = if payload.bytes().any(|b| b.is_ascii_whitespace()) {

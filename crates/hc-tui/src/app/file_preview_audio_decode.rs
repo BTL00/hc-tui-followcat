@@ -1,12 +1,14 @@
 //! Pure-Rust audio decoding and waveform peak extraction via `symphonia`
-//! (MP3, WAV/PCM, OGG/Vorbis, FLAC).
+//! (MP1/MP2/MP3, WAV/AIFF/CAF PCM & ADPCM, OGG/Vorbis, FLAC, M4A/AAC/ALAC,
+//! MKV/WebM with supported audio codecs).
 
 use std::io::{BufWriter, Cursor, Write};
 use std::sync::Arc;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_VORBIS, CodecType, DecoderOptions,
+    CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP1, CODEC_TYPE_MP2,
+    CODEC_TYPE_MP3, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, CodecType, DecoderOptions,
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -42,20 +44,30 @@ pub(super) fn decode_audio_bytes(
         )
         .map_err(|err| format!("Unsupported or corrupted audio file: {err}"))?;
     let mut format = probed.format;
+    let codecs = symphonia::default::get_codecs();
     let track = format
         .default_track()
-        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .filter(|t| codecs.get_codec(t.codec_params.codec).is_some())
         .or_else(|| {
             format
                 .tracks()
                 .iter()
-                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        })
-        .ok_or_else(|| "No supported audio track found".to_owned())?;
+                .find(|t| codecs.get_codec(t.codec_params.codec).is_some())
+        });
+    let Some(track) = track else {
+        if format
+            .tracks()
+            .iter()
+            .any(|t| t.codec_params.codec == CODEC_TYPE_OPUS)
+        {
+            return Err("Opus audio is not supported in built-in preview".into());
+        }
+        return Err("No supported audio track found".into());
+    };
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
     let format_label = audio_format_label(codec_params.codec, hint_ext);
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| format!("Unsupported audio codec: {err}"))?;
 
@@ -242,20 +254,64 @@ fn audio_format_label(codec: CodecType, hint_ext: Option<&str>) -> &'static str 
     if codec == CODEC_TYPE_MP3 {
         return "MP3";
     }
+    if codec == CODEC_TYPE_MP2 {
+        return "MP2";
+    }
+    if codec == CODEC_TYPE_MP1 {
+        return "MP1";
+    }
+    if codec == CODEC_TYPE_ALAC {
+        return "ALAC";
+    }
+    if codec == CODEC_TYPE_AAC {
+        return match hint_ext {
+            Some(ext) if ext.eq_ignore_ascii_case("m4a") => "M4A",
+            Some(ext) if ext.eq_ignore_ascii_case("mka") => "MKA",
+            _ => "AAC",
+        };
+    }
     if codec == CODEC_TYPE_FLAC {
         return "FLAC";
     }
     if codec == CODEC_TYPE_VORBIS {
-        return "OGG";
+        return match hint_ext {
+            Some(ext) if ext.eq_ignore_ascii_case("webm") => "WEBM",
+            Some(ext) if ext.eq_ignore_ascii_case("mka") => "MKA",
+            _ => "OGG",
+        };
     }
     if let Some(ext) = hint_ext {
         if ext.eq_ignore_ascii_case("wav") {
             return "WAV";
         }
+        if ext.eq_ignore_ascii_case("aif") || ext.eq_ignore_ascii_case("aiff") {
+            return "AIFF";
+        }
+        if ext.eq_ignore_ascii_case("caf") {
+            return "CAF";
+        }
+        if ext.eq_ignore_ascii_case("m4a") {
+            return "M4A";
+        }
+        if ext.eq_ignore_ascii_case("aac") {
+            return "AAC";
+        }
+        if ext.eq_ignore_ascii_case("mka") {
+            return "MKA";
+        }
+        if ext.eq_ignore_ascii_case("webm") {
+            return "WEBM";
+        }
         if ext.eq_ignore_ascii_case("mp3") {
             return "MP3";
         }
-        if ext.eq_ignore_ascii_case("ogg") {
+        if ext.eq_ignore_ascii_case("mp2") {
+            return "MP2";
+        }
+        if ext.eq_ignore_ascii_case("mp1") {
+            return "MP1";
+        }
+        if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
             return "OGG";
         }
         if ext.eq_ignore_ascii_case("flac") {

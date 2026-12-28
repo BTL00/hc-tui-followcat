@@ -11,13 +11,25 @@ pub(crate) type ExternalOpener = Arc<dyn Fn(&[String]) -> Result<(), String> + S
 /// True when `path` carries a raster image file extension supported by the
 /// built-in image preview decoder.
 pub(crate) fn is_image_path(path: &str) -> bool {
-    has_extension_in(path, &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+    has_extension_in(
+        path,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "pbm",
+            "pgm", "ppm", "pam", "pnm",
+        ],
+    )
 }
 
 /// True when `path` carries an audio file extension supported by the built-in
 /// audio preview decoder and player.
 pub(crate) fn is_audio_path(path: &str) -> bool {
-    has_extension_in(path, &["mp3", "wav", "ogg", "flac"])
+    has_extension_in(
+        path,
+        &[
+            "mp3", "mp2", "mp1", "wav", "ogg", "oga", "flac", "m4a", "aac", "aif", "aiff", "caf",
+            "mka", "webm",
+        ],
+    )
 }
 
 /// True when `path` carries an HTML file extension handled by the built-in
@@ -287,9 +299,10 @@ fn has_known_bare_extension(name: &str) -> bool {
         "rs", "py", "md", "txt", "toml", "json", "jsonl", "yaml", "yml", "sh", "bash", "zsh",
         "fish", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java",
         "kt", "swift", "rb", "php", "lua", "zig", "nix", "sql", "css", "scss", "html", "htm",
-        "xml", "svg", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "wav", "ogg", "flac",
-        "ini", "cfg", "conf", "env", "lock", "log", "csv", "diff", "patch", "proto", "graphql",
-        "vue", "svelte",
+        "xml", "svg", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga",
+        "qoi", "pbm", "pgm", "ppm", "pam", "pnm", "mp3", "mp2", "mp1", "wav", "ogg", "oga", "flac",
+        "m4a", "aac", "aif", "aiff", "caf", "mka", "webm", "ini", "cfg", "conf", "env", "lock",
+        "log", "csv", "diff", "patch", "proto", "graphql", "vue", "svelte",
     ];
     EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known))
 }

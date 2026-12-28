@@ -59,6 +59,49 @@ pub trait FrameCursor {
     /// Kitty graphics commands for the upcoming frame. `AnsiBackend`
     /// writes them inside the synchronized block; other backends drop them.
     fn set_frame_graphics(&mut self, _commands: Vec<u8>) {}
+    /// True when the underlying asynchronous host writer already has a frame
+    /// in flight — `App::maybe_draw` defers composition until completion so
+    /// ratatui diff buffers, hyperlinks, and Kitty graphics stay consistent.
+    fn output_busy(&self) -> bool {
+        false
+    }
+}
+
+/// Byte sink accepted by [`AnsiBackend`]. Synchronous writers flush inline;
+/// [`crate::host_out::HostOutFrameWriter`] overrides `output_busy` and
+/// `write_frame` to hand complete frames to the dedicated OS writer thread
+/// without blocking the Tokio loop.
+pub trait HostSink: Write {
+    fn output_busy(&self) -> bool {
+        false
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.write_all(frame)?;
+        self.flush()
+    }
+}
+
+impl HostSink for Vec<u8> {}
+impl HostSink for io::Stdout {}
+impl<W: HostSink + ?Sized> HostSink for &mut W {
+    fn output_busy(&self) -> bool {
+        (**self).output_busy()
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        (**self).write_frame(frame)
+    }
+}
+impl<W: HostSink> HostSink for crate::app::HostOutput<W> {
+    fn output_busy(&self) -> bool {
+        self.inner().output_busy()
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.write_all(frame)?;
+        self.flush()
+    }
 }
 
 impl FrameCursor for ratatui::backend::TestBackend {}
@@ -139,7 +182,7 @@ impl<W: Write> AnsiBackend<W> {
     }
 }
 
-impl<W: Write> FrameCursor for AnsiBackend<W> {
+impl<W: HostSink> FrameCursor for AnsiBackend<W> {
     fn set_frame_cursor(&mut self, cursor: HostCursor) {
         self.cursor = Some(cursor);
     }
@@ -160,9 +203,12 @@ impl<W: Write> FrameCursor for AnsiBackend<W> {
     fn set_frame_graphics(&mut self, commands: Vec<u8>) {
         self.graphics = commands;
     }
+    fn output_busy(&self) -> bool {
+        self.out.output_busy()
+    }
 }
 
-impl<W: Write> Backend for AnsiBackend<W> {
+impl<W: HostSink> Backend for AnsiBackend<W> {
     type Error = io::Error;
 
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
@@ -341,8 +387,7 @@ impl<W: Write> Backend for AnsiBackend<W> {
         self.frame.extend_from_slice(b"\x1b[?2026l");
         let _ = write!(self.frame, "\x1b[{};{}H", cursor.y + 1, cursor.x + 1);
         self.frame.extend_from_slice(vis);
-        self.out.write_all(&self.frame)?;
-        self.out.flush()?;
+        self.out.write_frame(&self.frame)?;
         // Release oversized backing storage after a large graphics upload so
         // ordinary text frames do not stay pinned at multi-megabyte capacity.
         const MAX_RETAINED_FRAME_CAPACITY: usize = 1024 * 1024;

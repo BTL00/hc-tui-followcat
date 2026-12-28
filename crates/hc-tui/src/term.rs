@@ -51,6 +51,11 @@ pub struct TermGuard {
     /// `>4;2m`), `None` when the env probe said no — restore then
     /// skips `>4;0m` the way the reference does.
     modify_other_keys: Option<&'static str>,
+    /// Optional asynchronous host writer owned by `TermGuard` so drop order is
+    /// always: release app images -> submit terminal restore sequences ->
+    /// bounded drain -> `disable_raw_mode()` -> join writer thread.
+    #[cfg(unix)]
+    host_out: Option<crate::host_out::HostOut>,
 }
 
 impl TermGuard {
@@ -89,6 +94,8 @@ impl TermGuard {
                 erase,
                 scheme_reports: true,
                 modify_other_keys: mok,
+                #[cfg(unix)]
+                host_out: None,
             }),
             Err(e) => {
                 // Best-effort restore of whatever succeeded — the same
@@ -127,6 +134,40 @@ impl TermGuard {
     /// The startup modifyOtherKeys sequence selected for this host, if any.
     pub fn modify_other_keys(&self) -> Option<&'static str> {
         self.modify_other_keys
+    }
+
+    /// Transfers ownership of `HostOut` to `TermGuard` so terminal restore
+    /// sequences always submit before `HostOut` finishes and `disable_raw_mode`
+    /// runs unconditionally even on panic or early error returns.
+    #[cfg(unix)]
+    pub fn attach_host_out(&mut self, host_out: crate::host_out::HostOut) {
+        self.host_out = Some(host_out);
+    }
+
+    fn restore_sequences(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        // Restore the outer cursor first: visibility and the user's
+        // own shape, whatever the inner program asked for.
+        let _ = crossterm::queue!(out, Show, SetCursorStyle::DefaultUserShape);
+        if self.modify_other_keys.is_some() {
+            out.extend_from_slice(MODIFY_OTHER_KEYS_OFF.as_bytes());
+        }
+        if self.keyboard {
+            let _ = crossterm::queue!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = crossterm::queue!(
+            out,
+            EnableLineWrap,
+            DisableBracketedPaste,
+            DisableFocusChange,
+            DisableMouseCapture
+        );
+        let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut out);
+        if self.scheme_reports {
+            out.extend_from_slice(SCHEME_REPORT_OFF.as_bytes());
+        }
+        let _ = crossterm::queue!(out, LeaveAlternateScreen);
+        out
     }
 }
 
@@ -167,28 +208,20 @@ fn host_modify_other_keys_mode() -> Option<&'static str> {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        // Restore the outer cursor first: visibility and the user's
-        // own shape, whatever the inner program asked for.
-        let _ = execute!(self.out, Show, SetCursorStyle::DefaultUserShape);
-        if self.modify_other_keys.is_some() {
-            let _ = self.out.write_all(MODIFY_OTHER_KEYS_OFF.as_bytes());
+        let restore = self.restore_sequences();
+        #[cfg(unix)]
+        if let Some(host_out) = self.host_out.take() {
+            let handle = host_out.handle();
+            let _ = handle.submit_teardown(&restore);
+            handle.finish(crate::host_out::DEFAULT_SHUTDOWN_BUDGET);
+            // Raw termios restoration is independent of stdout progress so a
+            // permanently stalled PTY still leaves the terminal cooked.
+            let _ = disable_raw_mode();
+            drop(host_out);
+            return;
         }
-        if self.keyboard {
-            let _ = execute!(self.out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(
-            self.out,
-            EnableLineWrap,
-            DisableBracketedPaste,
-            DisableFocusChange
-        );
-        let _ = execute!(self.out, DisableMouseCapture);
-        let _ = crate::terminal_modes::clear_host_mouse_reporting(&mut self.out);
-        if self.scheme_reports {
-            let _ = self.out.write_all(SCHEME_REPORT_OFF.as_bytes());
-        }
-        let _ = execute!(self.out, LeaveAlternateScreen);
-        let _ = disable_raw_mode();
+        let _ = self.out.write_all(&restore);
         let _ = self.out.flush();
+        let _ = disable_raw_mode();
     }
 }

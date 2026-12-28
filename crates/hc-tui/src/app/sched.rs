@@ -24,6 +24,10 @@ pub struct Scheduler {
     pub armed: u64,
     /// Dirty requests taken, whether or not they armed a draw.
     marks: u64,
+    /// True while the asynchronous host output writer still has a rendered
+    /// frame in flight; suppresses draw deadlines without dropping dirt so
+    /// the event loop never hot-loops while the host PTY is stalled.
+    output_busy: bool,
 }
 
 impl Scheduler {
@@ -43,14 +47,21 @@ impl Scheduler {
         self.due = Some(earliest.max(now));
     }
 
-    /// The armed deadline, when dirty work is waiting.
-    pub fn deadline(&self) -> Option<Instant> {
-        self.due
+    /// Marks whether the asynchronous host writer currently has a frame in
+    /// flight. While busy, `deadline()` stays `None` and `due_now()` stays
+    /// `false`, while `mark_dirty()` keeps coalescing pending updates.
+    pub fn set_output_busy(&mut self, busy: bool) {
+        self.output_busy = busy;
     }
 
-    /// Whether the armed deadline has been reached.
+    /// The armed deadline, when dirty work is waiting and host output is ready.
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.output_busy { None } else { self.due }
+    }
+
+    /// Whether the armed deadline has been reached and host output is ready.
     pub fn due_now(&self, now: Instant) -> bool {
-        self.due.is_some_and(|due| due <= now)
+        !self.output_busy && self.due.is_some_and(|due| due <= now)
     }
 
     /// A draw ran: un-arms the deadline and stamps it.
@@ -175,5 +186,24 @@ mod tests {
         assert_eq!(sched.deadline(), None);
         sched.mark_dirty(t0);
         assert!(sched.due_now(t0));
+    }
+
+    /// While the asynchronous host writer is busy, dirt still coalesces in
+    /// `due` without arming a hot timer; clearing busy releases the draw at
+    /// once when the frame slot has elapsed.
+    #[test]
+    fn output_busy_suppresses_deadline_and_coalesces_until_complete() {
+        let mut sched = Scheduler::default();
+        let t0 = t(0);
+        sched.mark_dirty(t0);
+        sched.drew(t0);
+        sched.set_output_busy(true);
+        sched.mark_dirty(t0 + Duration::from_millis(5));
+        sched.mark_dirty(t0 + Duration::from_millis(25));
+        assert_eq!(sched.deadline(), None);
+        assert!(!sched.due_now(t0 + Duration::from_millis(25)));
+        sched.set_output_busy(false);
+        assert_eq!(sched.deadline(), Some(t0 + FRAME));
+        assert!(sched.due_now(t0 + Duration::from_millis(25)));
     }
 }

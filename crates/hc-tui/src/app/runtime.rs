@@ -11,6 +11,14 @@ impl App {
         term: &mut Terminal<B>,
         now: Instant,
     ) -> Result<(), B::Error> {
+        // Reserve single-frame output capacity before composing so ratatui's
+        // diff buffers, emitted hyperlinks, Kitty graphics cache, and draw
+        // acknowledgements never advance ahead of an in-flight host write.
+        if term.backend().output_busy() {
+            self.sched.set_output_busy(true);
+            return Ok(());
+        }
+        self.sched.set_output_busy(false);
         if !self.sched.due_now(now) {
             return Ok(());
         }
@@ -51,6 +59,9 @@ impl App {
         self.emitted_hyperlinks = frame_links;
         if term.backend().emitted() {
             self.sched.drew(now);
+            if term.backend().output_busy() {
+                self.sched.set_output_busy(true);
+            }
             self.probe
                 .draws
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -105,7 +116,34 @@ impl App {
     pub(super) fn release_host_images(&mut self) {
         let images = self.graphics.release_all();
         if !images.is_empty() {
-            let _ = (self.host_control)(&images);
+            if let Some(teardown) = self.host_teardown.as_mut() {
+                let _ = teardown(&images);
+            } else {
+                let _ = (self.host_control)(&images);
+            }
+        }
+    }
+
+    /// Attaches the asynchronous host output completion/error channel so
+    /// `App::run` wakes immediately when an in-flight frame finishes writing.
+    #[cfg(unix)]
+    pub fn set_host_out_events(&mut self, rx: mpsc::Receiver<crate::host_out::HostOutEvent>) {
+        self.host_out_rx = Some(rx);
+    }
+
+    /// Injects a reserved teardown control sink (used for image releases on
+    /// exit so they bypass ordinary control queue backpressure).
+    pub fn set_host_teardown(&mut self, sink: HostControlSink) {
+        self.host_teardown = Some(sink);
+    }
+
+    #[cfg(unix)]
+    async fn host_out_event(
+        rx: &mut Option<mpsc::Receiver<crate::host_out::HostOutEvent>>,
+    ) -> Option<crate::host_out::HostOutEvent> {
+        match rx {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -234,6 +272,24 @@ impl App {
                         }
                         None => {
                             self.core_drift_rx = None;
+                        }
+                    }
+                },
+                out_ev = Self::host_out_event(&mut self.host_out_rx) => {
+                    match out_ev {
+                        Some(crate::host_out::HostOutEvent::FrameDone) => {
+                            self.sched.set_output_busy(false);
+                            self.maybe_draw(term, Instant::now())?;
+                            continue;
+                        }
+                        Some(crate::host_out::HostOutEvent::Failed(err)) => {
+                            self.background_failure = Some(err);
+                            self.quitting = true;
+                            break;
+                        }
+                        None => {
+                            self.host_out_rx = None;
+                            continue;
                         }
                     }
                 },
@@ -386,6 +442,11 @@ impl App {
                 consecutive_key_turns = 0;
             }
             self.housekeeping(kind, base_wake, dirty, serviced_pane);
+            // Keep pane geometry synchronized even while host output is busy so
+            // a stalled outer PTY cannot defer inner pane resizes indefinitely.
+            if matches!(kind, WakeKind::Input | WakeKind::View) {
+                self.sync_tiled_geometry(self.area.0, self.area.1);
+            }
             self.maybe_draw(term, Instant::now())?;
             self.post_draw_sync(kind, &mut need_pane_sync);
             self.probe.dirty_marks[kind as usize].fetch_add(
@@ -410,8 +471,11 @@ impl App {
         // already be gone (the window closed), so a failed paint must not
         // skip the releases and shutdown below or fail a clean exit.
         let now = Instant::now();
-        self.sched.force_due(now);
-        let _ = self.maybe_draw(term, now);
+        if !term.backend().output_busy() {
+            self.sched.set_output_busy(false);
+            self.sched.force_due(now);
+            let _ = self.maybe_draw(term, now);
+        }
         // Detach/quitting while keys are held: the pane's program saw
         // presses and must see their releases before the attach dies.
         // The source server drains delivered presses on detach, independently

@@ -20,6 +20,8 @@ pub mod core_start;
 pub mod diag;
 pub(crate) mod file_links;
 pub mod host;
+#[cfg(unix)]
+pub mod host_out;
 pub(crate) mod hyperlinks;
 pub mod input;
 mod kitty_graphics;
@@ -58,7 +60,7 @@ pub(crate) mod worktree_submodules;
 
 mod mouse_geometry;
 
-mod ansi;
+pub mod ansi;
 
 mod keybind_help;
 

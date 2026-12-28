@@ -634,3 +634,195 @@ async fn host_modes_reassert_safely_on_resize_and_focus_cycles() {
         "closing input must end run"
     );
 }
+
+/// While the asynchronous host writer is busy (`output_busy() == true`),
+/// `App::run` must defer frame composition (no speculative draws or hot
+/// timer loops), keep forwarding keyboard input to the live pane, and paint
+/// the latest coalesced state as soon as `HostOutEvent::FrameDone` arrives.
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_host_output_coalesces_frames_keeps_input_live_and_resumes_on_done() {
+    use hc_tui::host_out::HostOutEvent;
+    use ratatui::backend::{Backend, ClearType, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Size};
+    use std::sync::atomic::AtomicBool;
+
+    struct StallableBackend {
+        inner: TestBackend,
+        busy: Arc<AtomicBool>,
+        stall_on_flush: Arc<AtomicBool>,
+    }
+
+    impl hc_tui::ansi::FrameCursor for StallableBackend {
+        fn output_busy(&self) -> bool {
+            self.busy.load(Ordering::Acquire)
+        }
+    }
+
+    impl Backend for StallableBackend {
+        type Error = std::convert::Infallible;
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, pos: P) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(pos)
+        }
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.inner.clear()
+        }
+        fn clear_region(&mut self, kind: ClearType) -> Result<(), Self::Error> {
+            self.inner.clear_region(kind)
+        }
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.inner.size()
+        }
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.inner.flush()?;
+            if self.stall_on_flush.load(Ordering::Acquire) {
+                self.busy.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    let (sub_tx, subs) = mpsc::channel(4);
+    let (attach_tx, attaches) = mpsc::channel(8);
+    let rpc: OpenRpc = Arc::new(|| Box::pin(std::future::pending()));
+    let watcher = Watcher::with_openers(rpc, loopcore::sub_opens(sub_tx), WatchParams::default());
+    let config = hc_tui::config::Config::default();
+    let shell = hc_tui::chrome::ClientShellConfig::from_config(
+        &config,
+        None,
+        None,
+        std::path::PathBuf::new(),
+    );
+    let probe = Arc::new(Probe::default());
+    let mut app = App::new(
+        watcher,
+        loopcore::attach_opens(attach_tx),
+        config.live_keybinds(),
+        shell,
+        probe.clone(),
+    );
+    let (host_out_tx, host_out_rx) = mpsc::channel(8);
+    app.set_host_out_events(host_out_rx);
+
+    let busy = Arc::new(AtomicBool::new(false));
+    let stall_on_flush = Arc::new(AtomicBool::new(false));
+    let mut terminal = Terminal::new(StallableBackend {
+        inner: TestBackend::new(80, 24),
+        busy: Arc::clone(&busy),
+        stall_on_flush: Arc::clone(&stall_on_flush),
+    })
+    .unwrap();
+    let (ui_tx, mut ui) = mpsc::channel(32);
+    let (_reply_tx, mut replies) = mpsc::channel(8);
+    let mut run_fut = Box::pin(app.run(&mut terminal, &mut ui, &mut replies));
+
+    let session_task = tokio::spawn(async move {
+        let mut subs = subs;
+        let mut attaches = attaches;
+        loopcore::Session::connect(
+            &mut subs,
+            &mut attaches,
+            2,
+            serde_json::json!({
+                "seq": 1,
+                "terminals": [loopcore::terminal_json("t1", "one", 1)],
+            }),
+        )
+        .await
+    });
+    let mut session = {
+        let mut connected = None;
+        for _ in 0..200 {
+            if session_task.is_finished() {
+                connected = Some(session_task.await.unwrap());
+                break;
+            }
+            settle(&mut run_fut, 1).await;
+        }
+        connected.expect("the session never connected")
+    };
+    let t1_active = session.active_wire("t1");
+    session.send_data(t1_active, b"\x1b[?9001lINIT\r\n").await;
+    settle(&mut run_fut, 4).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    settle(&mut run_fut, 2).await;
+
+    // Stall host output on the next frame (wait past the 16 ms frame cap so
+    // FRAME-ONE is due immediately).
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    stall_on_flush.store(true, Ordering::Release);
+    session.send_data(t1_active, b"FRAME-ONE\r\n").await;
+    settle(&mut run_fut, 3).await;
+    assert!(
+        busy.load(Ordering::Acquire),
+        "frame 1 should now be in flight"
+    );
+    let draws_while_stalled = probe.draws.load(Ordering::Relaxed);
+    let wakeups_before_wait = probe.wakeups.load(Ordering::Relaxed);
+
+    // Emit more pane output + send keystrokes while stalled; input must still
+    // reach the pane and no speculative frames may compose.
+    session.send_data(t1_active, b"COALESCED-FINAL\r\n").await;
+    ui_tx.send(UiEvent::Text("hello".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    settle(&mut run_fut, 3).await;
+    session.expect_input(t1_active, b"hello").await;
+    assert_eq!(
+        probe.draws.load(Ordering::Relaxed),
+        draws_while_stalled,
+        "must not compose new frames while previous frame is in flight"
+    );
+    assert!(
+        probe.wakeups.load(Ordering::Relaxed) - wakeups_before_wait < 40,
+        "must not hot-loop while host output is stalled"
+    );
+
+    // Unblock host output: FrameDone wakes the loop and paints COALESCED-FINAL.
+    stall_on_flush.store(false, Ordering::Release);
+    busy.store(false, Ordering::Release);
+    host_out_tx.send(HostOutEvent::FrameDone).await.unwrap();
+    settle(&mut run_fut, 3).await;
+    assert!(
+        probe.draws.load(Ordering::Relaxed) > draws_while_stalled,
+        "FrameDone must immediately draw coalesced updates"
+    );
+
+    drop(ui_tx);
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(30), &mut run_fut)
+        .await
+        .expect("closing input must end run")
+        .expect("run must exit cleanly");
+    drop(run_fut);
+    let screen: String = terminal
+        .backend()
+        .inner
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        screen.contains("COALESCED-FINAL"),
+        "expected coalesced final frame on screen after resume"
+    );
+}

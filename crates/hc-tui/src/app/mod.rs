@@ -496,6 +496,12 @@ pub struct App {
     /// Host-mode control writes (keyboard pop/push), injected by cli —
     /// headless tests get the no-op default.
     host_control: HostControlSink,
+    /// Optional reserved teardown sink (bypasses ordinary control bounds on
+    /// exit for Kitty image release); falls back to `host_control` when unset.
+    host_teardown: Option<HostControlSink>,
+    /// Asynchronous completion/failure notifications from `HostOut`.
+    #[cfg(unix)]
+    host_out_rx: Option<mpsc::Receiver<crate::host_out::HostOutEvent>>,
     /// Pane-bound forwarded presses — the reference's `InputLeaseTable`
     /// scoped to one local source and one attach. A routed press keeps
     /// a lease: repeats keep routing, releases close it, and a detach

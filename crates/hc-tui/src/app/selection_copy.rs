@@ -45,8 +45,9 @@ impl App {
         let mut shown = false;
         for content in kept {
             let sequence = crate::selection::osc52_sequence(&content);
-            let _ = (self.host_control)(sequence.as_bytes());
-            shown |= self.show_copy_feedback(Instant::now());
+            if (self.host_control)(sequence.as_bytes()).is_ok() {
+                shown |= self.show_copy_feedback(Instant::now());
+            }
         }
         shown
     }
@@ -72,8 +73,9 @@ impl App {
             return;
         };
         let sequence = crate::selection::osc52_sequence(text.as_bytes());
-        let _ = (self.host_control)(sequence.as_bytes());
-        if self.show_copy_feedback(Instant::now()) {
+        if (self.host_control)(sequence.as_bytes()).is_ok()
+            && self.show_copy_feedback(Instant::now())
+        {
             self.sched.mark_dirty(Instant::now());
         }
     }

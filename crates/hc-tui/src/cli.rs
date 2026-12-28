@@ -3,14 +3,13 @@
 //! endpoint. Help and version answer before anything connects.
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use hc_proto::endpoint::{self, Endpoint, Env, Platform};
 use hc_proto::watch::{WatchParams, Watcher};
 
-use crate::app::{App, HostOutput, OpenAttach, Probe};
+use crate::app::{App, OpenAttach, Probe};
 use crate::cli_endpoint::{apply_endpoint_app, apply_endpoint_shell, shared_attach, shared_rpc};
 pub use crate::cli_endpoint::{help_text, self_caller};
 
@@ -197,44 +196,47 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
         })
     });
     let mouse_capture = shell.mouse_capture;
-    // Guard declared before the app and the terminal: they drop first (the
-    // app frees its host images then), the guard restores raw mode/modes/
-    // cursor last — on success, error and panic paths alike.
-    let mut guard =
-        crate::term::TermGuard::enter(mouse_capture).map_err(|e| format!("terminal setup: {e}"))?;
     let probe = Arc::new(Probe {
         publish_panes: crate::diag::requested(env),
         ..Probe::default()
     });
+    // Guard declared before HostOut, app, and terminal: app frees host images
+    // first, guard submits terminal restore sequences and drains HostOut within
+    // a bounded budget before unconditionally calling disable_raw_mode().
+    let mut guard =
+        crate::term::TermGuard::enter(mouse_capture).map_err(|e| format!("terminal setup: {e}"))?;
+    let mut host_out = crate::host_out::HostOut::spawn_stdout(Arc::clone(&probe))
+        .map_err(|e| format!("host output: {e}"))?;
+
     let mut app = App::new(watcher, open, live, shell, Arc::clone(&probe));
 
     app.set_operations(rpc);
     apply_endpoint_app(&mut app, endpoint, env);
 
-    let backend =
-        crate::ansi::AnsiBackend::new(HostOutput::new(std::io::stdout(), Arc::clone(&probe)));
+    let backend = crate::ansi::AnsiBackend::new(host_out.frame_writer());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| format!("terminal: {e}"))?;
-    // The single reader owns stdin: user input and the host's query
-    // replies share it — write the queries first so the reader decodes
-    // replies from its armed reply windows, never as keys.
-    let cell_query = crate::host::send_theme_query().map_err(|e| format!("theme query: {e}"))?;
+    // Spawn the single input reader with startup query reply windows armed,
+    // then transmit the startup theme/capability query through HostOut so all
+    // runtime stdout writes remain serialized through one owner.
+    let (cell_query, startup_query) = crate::host::startup_theme_query();
     let mut reader =
         crate::reader::spawn_reader(256, mouse_capture, true, cell_query, Arc::clone(&probe))
             .map_err(|e| format!("input reader: {e}"))?;
+    host_out.set_reader_control(reader.host_control());
+    let control_out = host_out.handle();
+    let teardown_out = host_out.handle();
+    control_out
+        .try_submit_control(&startup_query)
+        .map_err(|e| format!("theme query: {e}"))?;
     app.set_host_facts(crate::host::unprobed_facts());
     app.set_host_erase_byte(guard.erase_byte());
     app.set_host_modify_other_keys(guard.modify_other_keys());
-    // Host-mode control writes (keyboard pop/push) go through the real
-    // stdout; the default sink is inert for tests.
-    let input_control = reader.host_control();
-    let control_probe = Arc::clone(&probe);
-    app.set_host_control(Box::new(move |bytes| {
-        use std::io::Write;
-        let mut out = HostOutput::new(std::io::stdout(), Arc::clone(&control_probe));
-        out.write_all(bytes).and_then(|()| out.flush())?;
-        input_control.written(bytes);
-        Ok(())
-    }));
+    if let Some(events) = host_out.take_events() {
+        app.set_host_out_events(events);
+    }
+    guard.attach_host_out(host_out);
+    app.set_host_control(Box::new(move |bytes| control_out.try_submit_control(bytes)));
+    app.set_host_teardown(Box::new(move |bytes| teardown_out.submit_teardown(bytes)));
     // The install channel gates in-place upgrades: a package-managed
     // or dev-build binary never gets `↵ update` (issue #44).
     app.set_install_source(crate::install_source::current(|key| {
@@ -265,14 +267,17 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
         .run(&mut terminal, &mut reader.ui, &mut reader.replies)
         .await;
     let restart = app.take_restart();
+    let app_failure = app.failure().map(str::to_owned);
     if let Some(diag) = diag {
         diag.finish();
     }
     reader.stop();
-    let _ = guard.writer().flush();
+    drop(app);
+    drop(terminal);
+    drop(guard);
     result.map_err(|e| e.to_string())?;
-    if let Some(error) = app.failure() {
-        return Err(error.to_string());
+    if let Some(error) = app_failure {
+        return Err(error);
     }
     if let Some(error) = reader.failure() {
         return Err(format!("input reader: {error}"));

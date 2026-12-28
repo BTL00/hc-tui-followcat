@@ -197,6 +197,14 @@ pub(crate) fn host_cell_size_query_required() -> bool {
     ioctl_cell_px().is_none()
 }
 
+/// Builds the startup theme + capability query sequence and reports whether a
+/// cell-size query (`CSI 16t`) is included so the caller can arm the reader
+/// and transmit the bytes through `HostOut`.
+pub(crate) fn startup_theme_query() -> (bool, Vec<u8>) {
+    let cell_query = host_cell_size_query_required();
+    (cell_query, query_sequence(cell_query).into_bytes())
+}
+
 /// The query sequence, in the reference's write order: capability
 /// probe first so flags/DA replies precede color answers; fg/bg then
 /// `OSC 4` entries (skipped under WSL — the reference's platform

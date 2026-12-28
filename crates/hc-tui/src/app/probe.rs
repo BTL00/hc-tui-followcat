@@ -73,6 +73,10 @@ impl<W: Write> HostOutput<W> {
     pub fn new(inner: W, probe: Arc<Probe>) -> HostOutput<W> {
         HostOutput { inner, probe }
     }
+
+    pub(crate) fn inner(&self) -> &W {
+        &self.inner
+    }
 }
 
 impl<W: Write> Write for HostOutput<W> {

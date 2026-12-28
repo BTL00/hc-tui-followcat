@@ -336,6 +336,7 @@ fn cell_output_failure_is_reported_to_the_terminal_guard_caller() {
             Ok(())
         }
     }
+    impl HostSink for Broken {}
     let cell = Cell::default();
     let mut backend = AnsiBackend::new(Broken);
     backend.draw(std::iter::once((0, 0, &cell))).unwrap();

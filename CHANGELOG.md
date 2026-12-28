@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.63 — 2026-12-28
+
 ### Added
 
 - Implement `edit_scrollback` (`prefix+e`): exports a bounded 1 MiB UTF-8 tail snapshot of the focused pane (unwrapping soft-wrapped lines, trimming trailing blank viewport rows, and reading the alternate screen safely without switching) via `machine.exec` stdin into a private `0700`/`0600` temporary file on the pane's machine, opens `$VISUAL`/`$EDITOR` in an ephemeral 90% popup positioned near the last populated line, and removes the temporary directory via a shell `trap` wrapper on exit or early dismissal.

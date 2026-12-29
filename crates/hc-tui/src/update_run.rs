@@ -206,7 +206,7 @@ fn supervise_child(
             .ok()
     });
 
-    let (status, cancelled) = loop {
+    let (status, cancel_deadline, killed, reaped_pgid) = loop {
         let mut state = supervisor
             .gate
             .lock()
@@ -216,12 +216,12 @@ fn supervise_child(
                 // Reaped: invalidate PGID atomically before releasing `gate`
                 // so neither late cancellation nor `App::drop` can ever signal
                 // after the OS is free to recycle this PID/PGID.
-                state.pgid = None;
-                break (Ok(status), state.cancel_deadline.is_some());
+                let pgid = state.pgid.take();
+                break (Ok(status), state.cancel_deadline, state.killed, pgid);
             }
             Err(err) => {
-                state.pgid = None;
-                break (Err(err), state.cancel_deadline.is_some());
+                let pgid = state.pgid.take();
+                break (Err(err), state.cancel_deadline, state.killed, pgid);
             }
             Ok(None) => {}
         }
@@ -245,10 +245,25 @@ fn supervise_child(
         let _ = supervisor.wake.wait_timeout(state, wait_dur);
     };
 
+    // If cancellation was requested and the leader exited before SIGKILL
+    // escalation (e.g. the shell died on SIGTERM while a child ignored SIGTERM),
+    // wait out the remaining grace while the process group still has live
+    // members (which pins the PGID in POSIX) and escalate to SIGKILL once.
+    if let (Some(deadline), false, Some(pgid)) = (cancel_deadline, killed, reaped_pgid) {
+        while group_alive(pgid) {
+            let now = Instant::now();
+            if now >= deadline {
+                signal_group(pgid, libc::SIGKILL);
+                break;
+            }
+            std::thread::sleep(deadline.saturating_duration_since(now).min(SUPERVISOR_POLL));
+        }
+    }
+
     // Wait for pipe drainers on normal completion so all output precedes
     // `Exited`. On explicit cancellation, skip blocking on any orphaned pipe
     // writer because the UI has already discarded this generation.
-    if !cancelled {
+    if cancel_deadline.is_none() {
         if let Some(handle) = out_thread {
             let _ = handle.join();
         }
@@ -291,8 +306,7 @@ pub(crate) fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
-/// Whether group `pgid` still has a live member (used by process-group tests).
-#[cfg(test)]
+/// Whether group `pgid` still has a live member.
 pub(crate) fn group_alive(pgid: i32) -> bool {
     pgid > 0 && unsafe { libc::kill(-pgid, 0) == 0 }
 }

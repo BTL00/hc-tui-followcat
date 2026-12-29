@@ -25,7 +25,7 @@ fn visible_pane_event(pane: &mut pane::Pane, event: PaneEv, now: Instant) -> boo
             (pane.input_backlog(), pane.notice().is_some()) != before
         }
         PaneEv::Out {
-            out: Output::Data(_),
+            out: Output::Data(_) | Output::Resize { .. },
             ..
         } => {
             let before = (

@@ -43,9 +43,18 @@ fn barrier(bytes: &[u8]) -> Option<usize> {
 }
 
 impl Repaint {
+    #[cfg(test)]
     pub fn new(vt: &mut Vt, now: Instant) -> Result<Self, hc_vt::Error> {
+        Self::new_with_pending(vt, &[], now)
+    }
+
+    pub fn new_with_pending(
+        vt: &mut Vt,
+        pending: &[u8],
+        now: Instant,
+    ) -> Result<Self, hc_vt::Error> {
         Ok(Self {
-            saved: vt.capture_appearance()?,
+            saved: vt.capture_appearance_with_pending(pending)?,
             tail: Vec::new(),
             bytes: 0,
             deadline: now + PAINT_FALLBACK_DELAY,
@@ -72,6 +81,19 @@ impl Repaint {
         self.bytes = 0;
         self.deadline = now + PAINT_FALLBACK_DELAY;
         self.reset_hyperlink = true;
+    }
+
+    pub fn interrupt_with_pending(
+        &mut self,
+        vt: &mut Vt,
+        pending: &[u8],
+        now: Instant,
+    ) -> Result<(), hc_vt::Error> {
+        self.interrupt(vt, now);
+        if !pending.is_empty() {
+            self.saved = vt.capture_appearance_with_pending(pending)?;
+        }
+        Ok(())
     }
 
     /// Releases without `?9001`: the held tail is live bytes, fed now.

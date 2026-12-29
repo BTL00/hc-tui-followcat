@@ -202,6 +202,7 @@ impl App {
             popup: None,
             popup_pending: None,
             cancelled_popup_actions: Default::default(),
+            pending_cancelled_popup_kills: Vec::new(),
             command_overlays: Vec::new(),
             peek: None,
             sched: sched::Scheduler::default(),

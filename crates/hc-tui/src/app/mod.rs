@@ -332,6 +332,9 @@ pub struct App {
     /// `Outcome::Ran` kills the orphaned remote popup terminal instead of
     /// attaching or leaking it.
     cancelled_popup_actions: std::collections::BTreeSet<crate::operations::ActionId>,
+    /// Cancelled popup terminals whose kill could not be submitted immediately
+    /// because the link was offline; drained once the same core returns online.
+    pending_cancelled_popup_kills: Vec<(String, String, u64)>,
     /// Pressed keys intercepted on behalf of a persistent float — their
     /// releases must not reach the program either.
     popup_key_suppress: std::collections::HashSet<hc_vt::Key>,

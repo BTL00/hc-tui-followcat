@@ -123,6 +123,44 @@ async fn supervisor_escalates_sigkill_after_grace_and_clears_pgid_on_reap() {
 }
 
 #[tokio::test]
+async fn supervisor_escalates_sigkill_to_surviving_children_after_leader_exits() {
+    let (tx, mut rx) = mpsc::channel(16);
+    // Child ignores SIGTERM while the leader shell does not: on cancel, the
+    // leader exits on SIGTERM immediately while the child survives in `-pgid`
+    // and must still be killed after grace.
+    let handle = spawn_group("(trap '' TERM; sleep 30) & echo ready; sleep 30", tx, 4).unwrap();
+    let pgid = handle.pgid().expect("live pgid");
+    let ready = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("ready line timed out");
+    assert!(matches!(
+        ready,
+        Some(UpdateEvent::Output { ref line, .. }) if line == "ready"
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    handle.cancel(Duration::from_millis(120));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, UpdateEvent::Exited { .. }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("exit event must arrive after leader and group cleanup");
+    assert_eq!(handle.pgid(), None, "supervisor clears pgid on reap");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while group_alive(pgid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !group_alive(pgid),
+        "SIGTERM-ignoring child surviving leader exit must still be killed after grace"
+    );
+}
+
+#[tokio::test]
 async fn supervisor_invalidates_pgid_before_exited_reaches_ui() {
     // Use a tiny channel capacity so the supervisor can reap the exited child
     // while `Output` events are still unread and `Exited` has NOT reached the UI.

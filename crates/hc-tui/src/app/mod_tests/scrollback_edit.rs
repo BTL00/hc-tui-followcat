@@ -468,3 +468,82 @@ async fn escape_cancels_popup_pending_and_kills_late_spawned_editor() {
         "cancelled popup terminal t77 must be killed remotely"
     );
 }
+
+#[tokio::test]
+async fn cancelled_popup_kill_queues_while_offline_and_flushes_on_reconnect() {
+    let mut vt = hc_vt::Vt::new(20, 4, 4096);
+    vt.feed(b"scrollback\r\n");
+    let mut app = app_for_scrollback("t1", "/work/demo", Some(vt));
+    let _ = draw_to(&mut app, 100, 30);
+
+    let (rpc_tx, rpc_rx) = mpsc::channel(4);
+    let (req_tx, mut req_rx) = mpsc::channel(16);
+    let _server = serve(
+        rpc_rx,
+        req_tx,
+        &[
+            "machine.exec",
+            "terminal.run",
+            "terminal.get",
+            "terminal.kill",
+            "doc.get",
+            "machine.list",
+            "terminal.list",
+        ],
+        Arc::new(|req: &Value| match req["method"].as_str() {
+            Some("machine.exec") => ran(0, false, "/tmp/hc-scrollback.esc2/scrollback.txt\n", ""),
+            Some("terminal.run") => {
+                let mut t = crate::sidebar::fixture::term("t78");
+                t.created_ms = 78;
+                t.labels
+                    .insert(crate::app::popup::POPUP_LABEL.into(), "1".into());
+                Ok(serde_json::to_value(t).unwrap())
+            }
+            Some("terminal.get") => {
+                let mut t = crate::sidebar::fixture::term("t78");
+                t.created_ms = 78;
+                Ok(serde_json::to_value(t).unwrap())
+            }
+            Some("terminal.kill") => Ok(serde_json::json!({})),
+            _ => rpc_error(-32601, "unknown_method"),
+        }),
+    );
+    app.set_operations(testcore::shared_rpc_opener(rpc_tx));
+
+    press_prefix_e(&mut app);
+    app.on_key(term_key(Key::Escape, Mods::NONE, KeyAction::Press), 100);
+    assert!(app.popup_pending.is_none());
+
+    // Simulate a brief link disconnect right before the late `Outcome::Ran` lands.
+    app.view.link = Link::Offline {
+        attempt: 1,
+        error: "transient drop".into(),
+    };
+    pump_operation(&mut app).await;
+    assert!(app.popup.is_none());
+    assert_eq!(app.pending_actions, 0);
+    assert_eq!(
+        app.pending_cancelled_popup_kills.len(),
+        1,
+        "cancelled popup kill must queue while offline instead of leaking"
+    );
+
+    // Reconnecting to the same core flushes the queued kill.
+    app.view.link = Link::Online;
+    app.reconcile_published_view();
+    assert!(app.pending_cancelled_popup_kills.is_empty());
+    assert_eq!(app.pending_actions, 1);
+    pump_operation(&mut app).await;
+    assert_eq!(app.pending_actions, 0);
+
+    let mut saw_kill = false;
+    while let Ok(req) = req_rx.try_recv() {
+        if req["method"] == "terminal.kill" && req["params"]["terminal"] == "t78" {
+            saw_kill = true;
+        }
+    }
+    assert!(
+        saw_kill,
+        "queued cancelled popup terminal t78 must be killed on reconnect"
+    );
+}

@@ -322,16 +322,18 @@ fn should_stitch_step(
         if prev_complete_file {
             return next_head.starts_with(':')
                 || next_head.starts_with("#L")
-                || next_head.starts_with("#l");
+                || next_head.starts_with("#l")
+                || combined_completes_extension(accumulated_prefix, next_head);
         }
         if prefix_is_complete_url(accumulated_prefix) {
-            if is_independent_file_link(next_head) {
+            if is_independent_file_link(next_head) || prefix_is_complete_url(next_head) {
                 return false;
             }
             return next_head
                 .starts_with(['/', '?', '&', '#', '%', '=', '+', '~', '.', ':', '-', '_'])
                 || next_head.ends_with([')', ']', '}'])
-                || combined_completes_extension(accumulated_prefix, next_head);
+                || combined_completes_extension(accumulated_prefix, next_head)
+                || looks_like_url_continuation(next_head);
         }
         return true;
     }
@@ -396,14 +398,39 @@ fn prefix_ends_with_known_file(prefix: &str) -> bool {
     has_known_bare_extension(last_seg)
 }
 
+fn looks_like_url_continuation(next_head: &str) -> bool {
+    let (s, e) = trim_token_wrappers(next_head, 0, next_head.len());
+    let core = &next_head[s..e];
+    if core.is_empty() || !core.is_ascii() {
+        return false;
+    }
+    // Mid-token column-edge URL wraps carry URL path/query/slug structure or
+    // numeric/hex identifiers (e.g. `ll/193`, `9a9de2c5`, `ge-name?foo=1`),
+    // distinguishing them from ordinary prose words (`Next`, `successfully`).
+    core.bytes().any(|b| {
+        matches!(
+            b,
+            b'/' | b'?' | b'&' | b'#' | b'%' | b'=' | b'+' | b'~' | b'-' | b'_'
+        ) || b.is_ascii_digit()
+    })
+}
+
 fn combined_completes_extension(prefix: &str, next_head: &str) -> bool {
     let (s, e) = trim_token_wrappers(prefix, 0, prefix.len());
     let core = &prefix[s..e];
     let last_seg = core.rsplit('/').next().unwrap_or(core);
-    if !last_seg.contains('.') || has_known_bare_extension(last_seg) {
+    if !last_seg.contains('.') {
         return false;
     }
-    let candidate = format!("{last_seg}{next_head}");
-    let (cs, ce) = trim_token_wrappers(&candidate, 0, candidate.len());
-    has_known_bare_extension(&candidate[cs..ce])
+    let (ns, ne) = trim_token_wrappers(next_head, 0, next_head.len());
+    let next_core = &next_head[ns..ne];
+    let ext_tail = next_core.split([':', '#']).next().unwrap_or(next_core);
+    if ext_tail.is_empty()
+        || ext_tail.len() > 6
+        || !ext_tail.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let candidate = format!("{last_seg}{ext_tail}");
+    has_known_bare_extension(&candidate)
 }

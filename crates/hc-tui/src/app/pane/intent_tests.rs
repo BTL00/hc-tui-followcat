@@ -319,6 +319,68 @@ async fn warm_mismatch_discards_queued_paste_and_semantic_keys_before_cold_reope
             frame.payload
         );
     }
+
+    // Verify recovery-window input typed AFTER warm_mismatch is preserved when
+    // the cold recovery attach lands (incarnation already updated on mismatch).
+    pane.want(None);
+    let mut pane2 = {
+        let (tx, mut rx2) = mpsc::channel(64);
+        let (accept_tx2, mut accept2) = mpsc::channel(4);
+        let open2: OpenAttach = Arc::new(move |params| {
+            let accept_tx2 = accept_tx2.clone();
+            Box::pin(async move {
+                let (core, read, write) = testcore::pair(64 * 1024);
+                let _ = accept_tx2.send((core, params.clone())).await;
+                Attach::open(read, write, None, &params).await
+            })
+        });
+        let mut p = Pane::new(tx, open2);
+        p.allocated(80, 24);
+        // Seed prior incarnation (created_ms=10, pid=100).
+        p.want(Some(spec(Role::Active)));
+        let (mut c0, _) = timeout(T, accept2.recv()).await.unwrap().unwrap();
+        let mut t0 = testcore::minimal_terminal();
+        t0["created_ms"] = serde_json::json!(10);
+        t0["pid"] = serde_json::json!(100);
+        c0.serve_attach(testcore::attach_result(CH, t0, true)).await;
+        step_until_live(&mut p, &mut rx2).await;
+        paint(&mut p, &mut rx2, &mut c0, b"old").await;
+
+        // Reopen warm expecting old incarnation (10, 100); core replies with (20, 200).
+        let vt = p.take_retained().expect("live vt");
+        p.want_retained(Some(spec(Role::Active)), Some(vt));
+        let (mut c1, _) = timeout(T, accept2.recv()).await.unwrap().unwrap();
+        let mut t1 = testcore::minimal_terminal();
+        t1["created_ms"] = serde_json::json!(20);
+        t1["pid"] = serde_json::json!(200);
+        c1.serve_attach(testcore::attach_result(CH, t1.clone(), true))
+            .await;
+        // Process warm_mismatch -> spawns cold recovery attach.
+        let (mut c2, params2) = timeout(T, async {
+            loop {
+                tokio::select! {
+                    ev = rx2.recv() => p.on_event(ev.unwrap(), Instant::now()),
+                    accepted = accept2.recv() => break accepted.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(params2.history > 0, "cold recovery must request history");
+        // Type fresh input during the cold recovery window aimed at the new program.
+        p.paste(b"fresh-ok");
+        c2.serve_attach(testcore::attach_result(CH, t1, true)).await;
+        step_until_live(&mut p, &mut rx2).await;
+        paint(&mut p, &mut rx2, &mut c2, b"new").await;
+        let data = read_kind(&mut c2, CH, Kind::Data).await;
+        assert_eq!(
+            String::from_utf8_lossy(&data.payload),
+            "fresh-ok",
+            "input typed during cold recovery must not be discarded a second time"
+        );
+        p
+    };
+    pane2.want(None);
 }
 
 #[tokio::test]

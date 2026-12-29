@@ -282,11 +282,7 @@ impl App {
         created_ms: u64,
     ) {
         if self.cancelled_popup_actions.remove(&id) {
-            self.submit_action(Action::Kill {
-                terminal,
-                created_ms,
-                allow_gone: true,
-            });
+            self.reap_cancelled_popup(terminal, created_ms);
             return;
         }
         let Some(pending) = self.popup_pending.take_if(|p| p.action_id == id) else {

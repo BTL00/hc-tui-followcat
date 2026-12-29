@@ -219,23 +219,18 @@ impl Pane {
                     && !live.paint_gate.await_paint()
                     && let Some(vt) = &mut self.vt
                 {
-                    // Settle complete held bytes from an open `?2026h` frame
-                    // into the old VT before capturing appearance so state
-                    // changes omitted by replacement paint (cursor style,
-                    // palette overrides) survive `DECSTR`, while discarding any
-                    // trailing incomplete `?2026` marker prefix.
+                    // Project complete held bytes from an open `?2026h` frame
+                    // through an isolated scratch VT when capturing appearance
+                    // so cursor-shape and palette updates survive `DECSTR`
+                    // without ever flashing cleared/half-drawn cells on the
+                    // visible VT ahead of the replacement paint.
                     let settled = self.sync_output.settle_for_resize();
-                    if !settled.is_empty() {
-                        vt.feed(&settled);
-                        self.pending_bells =
-                            self.pending_bells.saturating_add(vt.take_bell_count());
-                        self.pending_clipboard.extend(vt.take_clipboard_writes());
-                        let _ = vt.take_replies();
-                    }
                     if let Some(repaint) = &mut live.repaint {
-                        repaint.interrupt(vt, now);
+                        if let Err(error) = repaint.interrupt_with_pending(vt, &settled, now) {
+                            live.vt_broken = Some(format!("appearance snapshot: {error}"));
+                        }
                     } else {
-                        match repaint::Repaint::new(vt, now) {
+                        match repaint::Repaint::new_with_pending(vt, &settled, now) {
                             Ok(repaint) => live.repaint = Some(repaint),
                             Err(error) => {
                                 live.vt_broken = Some(format!("appearance snapshot: {error}"))
@@ -243,7 +238,7 @@ impl Pane {
                         }
                     }
                     // Wait for replacement paint (`?9001l` or fallback) instead
-                    // of presenting the settled pre-resize half-frame.
+                    // of presenting an intermediate pre-repaint frame.
                     suppress_intermediate_draw = live.repaint.is_some();
                 }
                 live.core_grid = grid;

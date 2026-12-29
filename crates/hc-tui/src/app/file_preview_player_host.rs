@@ -263,6 +263,8 @@ impl HostAudioWorker {
             }
             true
         } else {
+            // Detach the handle on timeout so `Drop` never blocks a second time.
+            let _ = self.thread.take();
             false
         }
     }
@@ -1199,5 +1201,33 @@ mod tests {
             "shutdown during playback took too long: {:?}",
             started.elapsed()
         );
+
+        // Case 3: a timed-out bounded shutdown detaches the thread handle so
+        // `Drop` does not block a second time.
+        let (stuck_tx, stuck_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut stuck_worker =
+            HostAudioWorker::try_new(move |_req, _offset, _remaining, _cancelled| {
+                let _ = stuck_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Err("released".into())
+            })
+            .expect("stuck worker starts");
+        let _h3 = stuck_worker.submit(sample_req(0));
+        stuck_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered stuck starter");
+        assert!(
+            !stuck_worker.shutdown_bounded(Duration::from_millis(30)),
+            "unresponsive starter must time out bounded shutdown"
+        );
+        let drop_started = Instant::now();
+        drop(stuck_worker);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(200),
+            "Drop after timed-out shutdown_bounded must not block again: {:?}",
+            drop_started.elapsed()
+        );
+        let _ = release_tx.send(());
     }
 }

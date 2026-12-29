@@ -24,6 +24,45 @@ impl Vt {
         })
     }
 
+    /// Snapshot explicit appearance after projecting `pending` pre-resize bytes
+    /// through an isolated 1x1 scratch VT so visible screen cells are never
+    /// mutated by an incomplete synchronized-output (`?2026h`) frame.
+    pub fn capture_appearance_with_pending(&mut self, pending: &[u8]) -> Result<Appearance, Error> {
+        let base = self.capture_appearance()?;
+        if pending.is_empty() {
+            return Ok(base);
+        }
+        let mut scratch = Vt::new(1, 1, 0);
+        let mut seed = String::new();
+        use std::fmt::Write;
+        for &(index, color) in &base.palette {
+            let _ = write!(
+                seed,
+                "\x1b]4;{index};rgb:{:02x}/{:02x}/{:02x}\x1b\\",
+                color.r, color.g, color.b
+            );
+        }
+        if base.overridden {
+            let style = match base.shape {
+                CursorShape::Bar => 6,
+                CursorShape::Underline => 4,
+                _ => 2,
+            };
+            let _ = write!(seed, "\x1b[{style} q");
+        }
+        if !seed.is_empty() {
+            scratch.feed(seed.as_bytes());
+        }
+        scratch.feed(pending);
+        let updated = scratch.capture_appearance()?;
+        Ok(Appearance {
+            shape: updated.shape,
+            overridden: updated.overridden,
+            cursor_revision: base.cursor_revision,
+            palette: updated.palette,
+        })
+    }
+
     /// Apply only omitted fields. An explicit field supplied by the paint wins.
     /// Dynamic OSC 10/11/12 colors already survive DECSTR in the pinned VT.
     pub fn restore_appearance(&mut self, saved: &Appearance) -> Result<(), Error> {

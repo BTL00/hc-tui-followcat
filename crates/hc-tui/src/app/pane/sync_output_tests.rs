@@ -397,23 +397,43 @@ async fn observer_resize_preserves_cursor_and_palette_from_open_sync_frame_and_d
     pane.on_output(Output::Data(b"initial\x1b[?9001l".to_vec()), now);
     assert!(pane.is_painted());
 
-    // Open a `?2026h` frame containing a bar cursor + palette color 1 change +
-    // partial text + a trailing incomplete `?2026` marker prefix.
+    // Open a `?2026h` frame containing a screen clear, bar cursor, palette color 1
+    // change, partial text, and a trailing incomplete `?2026` marker prefix.
     let held = pane.on_output(
-        Output::Data(b"\x1b[?2026h\x1b[5 q\x1b]4;1;#345678\x07STALE_PRE_RESIZE\x1b[?20".to_vec()),
+        Output::Data(
+            b"\x1b[?2026h\x1b[H\x1b[2J\x1b[5 q\x1b]4;1;#345678\x07STALE_PRE_RESIZE\x1b[?20"
+                .to_vec(),
+        ),
         now,
     );
     assert!(!held, "open ?2026h frame must stay held");
     assert!(pane.sync_output.holding());
 
-    // Observer resize settles complete held state into the VT ahead of
-    // Repaint::new() without presenting an intermediate frame.
+    // Observer resize captures appearance through an isolated scratch VT
+    // without mutating the visible VT's cells or presenting an intermediate frame.
     let drew_intermediate = pane.on_output(Output::Resize { cols: 60, rows: 20 }, now);
     assert!(
         !drew_intermediate,
         "observer resize must not present an intermediate pre-repaint frame"
     );
     assert!(!pane.sync_output.holding());
+    let pre_repaint_text: String = pane
+        .vt()
+        .unwrap()
+        .frame(0)
+        .unwrap()
+        .rows
+        .iter()
+        .flat_map(|r| r.cells.iter().map(|c| c.text.as_str()))
+        .collect();
+    assert!(
+        pre_repaint_text.contains("initial"),
+        "visible VT must keep last complete frame before ?9001l arrives: {pre_repaint_text:?}"
+    );
+    assert!(
+        !pre_repaint_text.contains("STALE_PRE_RESIZE"),
+        "incomplete ?2026h bytes must never leak onto visible VT: {pre_repaint_text:?}"
+    );
 
     // Replacement repaint starts in chunk 1 (still Waiting -> Held), then
     // finishes at `?9001l` followed by an open live `?2026h` frame.

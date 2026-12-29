@@ -756,4 +756,72 @@ fn hard_wrap_stitching_preserves_complete_urls_independent_paths_and_uri_scheme_
             "https: scheme-boundary stitch failed at ({col}, {row})"
         );
     }
+
+    // 3. Column-edge mid-token URL wraps (`.../pu` + `ll/193`) and truncated
+    //    extension wraps (`foo.c` + `pp:42`, `app.ts` + `x:5`, `x.js` + `on:7`)
+    //    still stitch cleanly.
+    let mut vt_mid = hc_vt::Vt::new(42, 12, 1024);
+    vt_mid.feed(
+        concat!(
+            "see https://github.com/followcat/hc-tui/pu\r\n",
+            "ll/193 for details\r\n",
+            "ref  https://github.com/followcat/hc-tui/c\r\n",
+            "ommit/d688519a9de2c52660 done\r\n",
+            "file /home/alice/projects/demo/alpha/foo.c\r\n",
+            "pp:42\r\n",
+            "code /home/alice/projects/demo/beta/app.ts\r\n",
+            "x:5\r\n",
+            "conf /home/alice/projects/demo/gamma/ex.js\r\n",
+            "on:7\r\n",
+        )
+        .as_bytes(),
+    );
+    for (col, row) in [(10, 0), (2, 1)] {
+        assert_eq!(
+            resolve_pane_link(&vt_mid, col, row),
+            Some(ResolvedLink::Web(
+                "https://github.com/followcat/hc-tui/pull/193".into()
+            )),
+            "mid-token URL wrap failed at ({col}, {row})"
+        );
+    }
+    for (col, row) in [(12, 2), (4, 3)] {
+        assert_eq!(
+            resolve_pane_link(&vt_mid, col, row),
+            Some(ResolvedLink::Web(
+                "https://github.com/followcat/hc-tui/commit/d688519a9de2c52660".into()
+            )),
+            "mid-token commit URL wrap failed at ({col}, {row})"
+        );
+    }
+    assert_eq!(
+        resolve_pane_link(&vt_mid, 20, 4),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/alpha/foo.cpp:42".into(),
+            path: "/home/alice/projects/demo/alpha/foo.cpp".into(),
+            line: Some(42),
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_mid, 20, 6),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/beta/app.tsx:5".into(),
+            path: "/home/alice/projects/demo/beta/app.tsx".into(),
+            line: Some(5),
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_mid, 20, 8),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/gamma/ex.json:7".into(),
+            path: "/home/alice/projects/demo/gamma/ex.json".into(),
+            line: Some(7),
+            end_line: None,
+            column: None,
+        }))
+    );
 }

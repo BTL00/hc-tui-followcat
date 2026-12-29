@@ -42,8 +42,11 @@ impl Pane {
         if warm_mismatch {
             // Discard queued semantic keys/pastes bound to the old incarnation
             // before opening the cold recovery attach so replacement processes
-            // never receive input intended for their predecessor.
+            // never receive input intended for their predecessor, and record
+            // the new incarnation now so fresh input typed during cold recovery
+            // is not discarded a second time when the recovery attach lands.
             self.discard_pending_incarnation();
+            self.incarnation = Some(incarnation);
             self.wire_lost();
             self.vt = None;
             self.render_cache = None;

@@ -231,3 +231,105 @@ async fn a_core_replacement_retires_pending_tab_and_workspace_gestures() {
     assert!(!app.tab_dragged);
     assert!(app.chrome_drag.is_none());
 }
+
+#[tokio::test]
+async fn close_workspace_scopes_to_target_endpoint_when_workspace_ids_collide() {
+    let mut local_t = crate::sidebar::fixture::term("t1");
+    local_t.pid = Some(1);
+    local_t.labels.insert("herdr.space".into(), "work".into());
+    local_t.labels.insert("herdr.tab".into(), "main".into());
+
+    let mut remote_t = crate::sidebar::fixture::term("box/r1");
+    remote_t.pid = Some(2);
+    remote_t.labels.insert("herdr.space".into(), "work".into());
+    remote_t.labels.insert("herdr.tab".into(), "main".into());
+
+    let mut app = app_with_terms(vec![local_t, remote_t]);
+    app.view.machines = Some(vec![crate::sidebar::fixture::machine("box", "connected")]);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+
+    let local_ws = app
+        .endpoint_snapshot(&ClientEndpointId::Local)
+        .unwrap()
+        .workspaces[0]
+        .workspace_id
+        .clone();
+    let remote_ws = app
+        .endpoint_snapshot(&ClientEndpointId::Remote("box".into()))
+        .unwrap()
+        .workspaces[0]
+        .workspace_id
+        .clone();
+    assert_eq!(
+        local_ws, remote_ws,
+        "fixture must exercise colliding workspace ids across endpoints"
+    );
+
+    app.close_workspace(&ClientEndpointId::Local, &local_ws);
+    let dialog = app.dialog.as_ref().expect("close confirmation dialog");
+    let super::super::dialogs::Body::Confirm(confirm) = &dialog.body else {
+        panic!("expected confirm body");
+    };
+    assert!(
+        confirm.detail.contains("1 pane"),
+        "confirmation must count only Local's pane, got: {}",
+        confirm.detail
+    );
+    let super::super::dialogs::Target::Close(crate::operations::Action::Close {
+        terminals,
+        memberships,
+        ..
+    }) = &dialog.target
+    else {
+        panic!("expected Close target");
+    };
+    assert_eq!(
+        terminals
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t1"],
+        "closing Local workspace must never include Remote panes"
+    );
+    assert_eq!(
+        memberships.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["t1"]
+    );
+    assert!(app.close_membership_valid(match &dialog.target {
+        super::super::dialogs::Target::Close(action) => action,
+        _ => unreachable!(),
+    }));
+
+    // Also verify closing the Remote workspace while Local stays active only
+    // targets Remote's pane and preserves valid membership.
+    app.dialog = None;
+    app.close_workspace(&ClientEndpointId::Remote("box".into()), &remote_ws);
+    let dialog = app
+        .dialog
+        .as_ref()
+        .expect("remote close confirmation dialog");
+    let super::super::dialogs::Target::Close(action) = &dialog.target else {
+        panic!("expected Close target");
+    };
+    let crate::operations::Action::Close {
+        terminals,
+        memberships,
+        ..
+    } = action
+    else {
+        panic!("expected Action::Close");
+    };
+    assert_eq!(
+        terminals
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["box/r1"]
+    );
+    assert_eq!(
+        memberships.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["box/r1"]
+    );
+    assert!(app.close_membership_valid(action));
+}

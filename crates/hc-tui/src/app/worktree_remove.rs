@@ -128,7 +128,14 @@ impl App {
             self.submit_worktree_remove_git();
             return;
         }
-        let Some(mut action) = self.close_action(&workspace_id, None, ids.clone()) else {
+        let origin_endpoint = self
+            .worktree_origin
+            .as_ref()
+            .map(|origin| origin.endpoint.clone())
+            .unwrap_or_else(|| self.projection.active_endpoint_id.clone());
+        let Some(mut action) =
+            self.close_action(&origin_endpoint, &workspace_id, None, ids.clone())
+        else {
             self.submit_worktree_remove_git();
             return;
         };

@@ -328,11 +328,11 @@ pub(super) async fn run(
             fallback,
             next,
         } => {
-            let mut last = None;
-            let mut closed = Vec::with_capacity(terminals.len());
-            // A confirmed group close can partially succeed. Persist each
-            // successful close before proceeding, and surface any later error.
-            for (terminal, created_ms) in terminals {
+            // Pre-validate every target's incarnation and membership before
+            // killing the first terminal so a stale or colliding target cannot
+            // partially destroy a workspace and fail mid-close.
+            let mut foreign_docs: BTreeMap<Option<String>, serde_json::Value> = BTreeMap::new();
+            for (terminal, created_ms) in &terminals {
                 let current = client
                     .terminal_get(TerminalParams {
                         terminal: terminal.clone(),
@@ -340,28 +340,56 @@ pub(super) async fn run(
                     })
                     .await
                     .map_err(|e| e.to_string())?;
-                if current.created_ms != created_ms {
+                if current.created_ms != *created_ms {
                     return Err("Close target was replaced; reopen the confirmation".into());
                 }
                 let expected = memberships
-                    .get(&terminal)
+                    .get(terminal)
                     .ok_or("Missing close membership")?;
                 let machine = terminal.split_once('/').map(|(m, _)| m);
-                let foreign = client
-                    .doc_get(DocGetParams {
-                        name: "herdr-app".into(),
-                        on: machine.map(str::to_owned),
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let spaces = crate::structure::read(&[&current], &foreign.value, machine);
+                let machine_key = machine.map(str::to_owned);
+                let foreign_value = match foreign_docs.get(&machine_key) {
+                    Some(value) => value,
+                    None => {
+                        let foreign = client
+                            .doc_get(DocGetParams {
+                                name: "herdr-app".into(),
+                                on: machine_key.clone(),
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        foreign_docs.entry(machine_key).or_insert(foreign.value)
+                    }
+                };
+                let spaces = crate::structure::read(&[&current], foreign_value, machine);
                 if !spaces.iter().any(|space| {
                     space.id == expected.0
                         && space.tabs.iter().any(|tab| {
-                            tab.id == expected.1 && tab.root.terminals().contains(&terminal)
+                            tab.id == expected.1 && tab.root.terminals().contains(terminal)
                         })
                 }) {
                     return Err("Close target moved; reopen the confirmation".into());
+                }
+            }
+
+            let mut last = None;
+            let mut closed = Vec::with_capacity(terminals.len());
+            // A confirmed group close can still partially succeed if the core
+            // disconnects or a later terminal is replaced mid-loop. Persist
+            // each successful close before proceeding, and re-verify
+            // incarnation immediately before each subsequent kill.
+            for (index, (terminal, created_ms)) in terminals.into_iter().enumerate() {
+                if index > 0 {
+                    let current = client
+                        .terminal_get(TerminalParams {
+                            terminal: terminal.clone(),
+                            caller: None,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if current.created_ms != created_ms {
+                        return Err("Close target was replaced; reopen the confirmation".into());
+                    }
                 }
                 match client
                     .terminal_kill(TerminalParams {

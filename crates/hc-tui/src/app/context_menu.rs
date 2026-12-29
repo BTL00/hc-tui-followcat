@@ -90,16 +90,16 @@ impl App {
             return;
         }
         if !self.shell_state.sidebar_collapsed {
-            let workspace_id = self
+            let workspace_hit = self
                 .hit_map
                 .workspaces
                 .iter()
                 .find(|h| {
                     h.endpoint_id == self.projection.active_endpoint_id && contains(h.rect, point)
                 })
-                .map(|h| h.workspace_id.clone());
-            if let Some(workspace_id) = workspace_id {
-                self.open_workspace_context_menu(&workspace_id, point);
+                .map(|h| (h.endpoint_id.clone(), h.workspace_id.clone()));
+            if let Some((endpoint_id, workspace_id)) = workspace_hit {
+                self.open_workspace_context_menu(&endpoint_id, &workspace_id, point);
                 return;
             }
         }
@@ -242,11 +242,15 @@ impl App {
         };
         let action = item.action;
         match &menu.target {
-            ContextMenuTarget::Workspace { workspace_id, .. } => match action {
+            ContextMenuTarget::Workspace {
+                endpoint_id,
+                workspace_id,
+                ..
+            } => match action {
                 ContextMenuAction::Rename => self.rename_workspace_for(workspace_id),
-                ContextMenuAction::Close => self.close_workspace(workspace_id),
+                ContextMenuAction::Close => self.close_workspace(endpoint_id, workspace_id),
                 ContextMenuAction::ToggleGroup => {
-                    self.toggle_workspace_context_group(workspace_id);
+                    self.toggle_workspace_context_group(endpoint_id, workspace_id);
                 }
                 ContextMenuAction::NewWorktree => {
                     self.begin_worktree_action_for(

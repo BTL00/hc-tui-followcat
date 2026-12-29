@@ -199,19 +199,35 @@ async fn workspace_close_kills_each_member_and_persists_after_every_kill() {
             .await;
         let mut written = serde_json::Value::Null;
         let mut version = 0u64;
-        for (terminal, created_ms) in [("t1", 1u64), ("t2", 2u64)] {
-            let get = next(&mut core, "terminal.get").await;
-            assert_eq!(get["params"]["terminal"], terminal);
+        let record_for = |terminal: &str, created_ms: u64| {
             let mut record = testcore::minimal_terminal();
             record["address"] = json!(terminal);
             record["created_ms"] = json!(created_ms);
             record["labels"] = json!({"herdr.space":"work","herdr.tab":"tab"});
-            core.reply(&get["id"], record.clone()).await;
-            let foreign = core.read_request().await;
-            assert_eq!(foreign["method"], "doc.get");
-            assert_eq!(foreign["params"]["name"], "herdr-app");
-            core.reply(&foreign["id"], json!({"value":null,"version":0}))
+            record
+        };
+        // Pre-validation pass verifies every target before any kill (fetching
+        // herdr-app once per machine).
+        for (i, (terminal, created_ms)) in [("t1", 1u64), ("t2", 2u64)].into_iter().enumerate() {
+            let get = next(&mut core, "terminal.get").await;
+            assert_eq!(get["params"]["terminal"], terminal);
+            core.reply(&get["id"], record_for(terminal, created_ms))
                 .await;
+            if i == 0 {
+                let foreign = core.read_request().await;
+                assert_eq!(foreign["method"], "doc.get");
+                assert_eq!(foreign["params"]["name"], "herdr-app");
+                core.reply(&foreign["id"], json!({"value":null,"version":0}))
+                    .await;
+            }
+        }
+        for (i, (terminal, created_ms)) in [("t1", 1u64), ("t2", 2u64)].into_iter().enumerate() {
+            let record = record_for(terminal, created_ms);
+            if i > 0 {
+                let get = next(&mut core, "terminal.get").await;
+                assert_eq!(get["params"]["terminal"], terminal);
+                core.reply(&get["id"], record.clone()).await;
+            }
             let kill = next(&mut core, "terminal.kill").await;
             assert_eq!(kill["params"]["terminal"], terminal);
             core.reply(&kill["id"], record).await;
@@ -243,6 +259,66 @@ async fn workspace_close_kills_each_member_and_persists_after_every_kill() {
     assert_eq!(written.version, 2);
     assert_eq!(written.document.closed.len(), 2);
     assert_eq!(written.document.focus.as_deref(), Some("t3"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn close_prevalidates_all_targets_before_killing_the_first() {
+    let (mut store, mut core) = store();
+    let membership = || ("space:4:work".into(), "space:4:work/tab:3:tab".into());
+    let server = tokio::spawn(async move {
+        hello(
+            &mut core,
+            &["doc.get", "doc.set", "terminal.get", "terminal.kill"],
+        )
+        .await;
+        let read = next(&mut core, "doc.get").await;
+        core.reply(&read["id"], json!({"value":null,"version":0}))
+            .await;
+
+        // First target is valid.
+        let get1 = next(&mut core, "terminal.get").await;
+        assert_eq!(get1["params"]["terminal"], "t1");
+        let mut t1 = testcore::minimal_terminal();
+        t1["address"] = json!("t1");
+        t1["created_ms"] = json!(1);
+        t1["labels"] = json!({"herdr.space":"work","herdr.tab":"tab"});
+        core.reply(&get1["id"], t1).await;
+        let foreign = core.read_request().await;
+        assert_eq!(foreign["method"], "doc.get");
+        assert_eq!(foreign["params"]["name"], "herdr-app");
+        core.reply(&foreign["id"], json!({"value":null,"version":0}))
+            .await;
+
+        // Second target was replaced — action must fail without killing t1.
+        let get2 = next(&mut core, "terminal.get").await;
+        assert_eq!(get2["params"]["terminal"], "t2");
+        let mut t2 = testcore::minimal_terminal();
+        t2["address"] = json!("t2");
+        t2["created_ms"] = json!(99);
+        t2["labels"] = json!({"herdr.space":"work","herdr.tab":"tab"});
+        core.reply(&get2["id"], t2).await;
+
+        assert!(
+            core.try_read_frame().await.is_none(),
+            "no terminal.kill may be sent when any close target fails pre-validation"
+        );
+    });
+    store
+        .submit(request(Action::Close {
+            terminals: vec![("t1".into(), 1), ("t2".into(), 2)],
+            memberships: BTreeMap::from([("t1".into(), membership()), ("t2".into(), membership())]),
+            fallback: BTreeMap::new(),
+            next: None,
+        }))
+        .unwrap();
+    let err = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(err.contains("replaced"), "{err}");
     server.await.unwrap();
 }
 

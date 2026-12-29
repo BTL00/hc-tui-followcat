@@ -49,7 +49,7 @@ pub use screen_text::{
     ScrollbackSnapshot,
 };
 pub use text::codepoint_width;
-pub use vt::{Error, Vt};
+pub use vt::{Error, MAX_CELL_PX, Vt};
 
 mod appearance;
 mod title;

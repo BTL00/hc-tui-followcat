@@ -250,25 +250,28 @@ impl App {
                 workspace_id,
                 ..
             } => match action {
-                ContextMenuAction::Rename => self.rename_workspace_for(workspace_id),
+                ContextMenuAction::Rename => self.rename_workspace_for(endpoint_id, workspace_id),
                 ContextMenuAction::Close => self.close_workspace(endpoint_id, workspace_id),
                 ContextMenuAction::ToggleGroup => {
                     self.toggle_workspace_context_group(endpoint_id, workspace_id);
                 }
                 ContextMenuAction::NewWorktree => {
                     self.begin_worktree_action_for(
+                        endpoint_id,
                         crate::input::KeybindAction::NewWorktree,
                         workspace_id,
                     );
                 }
                 ContextMenuAction::OpenWorktree => {
                     self.begin_worktree_action_for(
+                        endpoint_id,
                         crate::input::KeybindAction::OpenWorktree,
                         workspace_id,
                     );
                 }
                 ContextMenuAction::RemoveWorktree => {
                     self.begin_worktree_action_for(
+                        endpoint_id,
                         crate::input::KeybindAction::RemoveWorktree,
                         workspace_id,
                     );

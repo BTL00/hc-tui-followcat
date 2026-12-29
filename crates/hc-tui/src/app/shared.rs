@@ -489,15 +489,9 @@ impl App {
         }
     }
 
-    /// The machine that owns a workspace's panes, from whichever endpoint
-    /// publishes them. `None` means the local machine.
-    pub(super) fn workspace_machine(&self, workspace_id: &str) -> Option<String> {
-        self.workspace_machine_in(None, workspace_id)
-    }
-
-    /// `workspace_machine` restricted to one endpoint: workspace ids are
-    /// only unique within their endpoint, so a caller that already knows
-    /// the endpoint must not read another's.
+    /// Resolves the machine that owns a workspace's panes within one endpoint:
+    /// workspace ids are only unique within their endpoint, so callers must
+    /// pass the endpoint explicitly rather than scanning all endpoints.
     pub(super) fn workspace_machine_in(
         &self,
         endpoint: Option<&crate::chrome::snapshot::ClientEndpointId>,
@@ -535,7 +529,8 @@ impl App {
         tab_id: &str,
         change: Change,
     ) -> Option<Edit> {
-        let machine = self.workspace_machine(workspace_id);
+        let machine =
+            self.workspace_machine_in(Some(&self.projection.active_endpoint_id), workspace_id);
         Some(Edit {
             tab: crate::project::layout_key(machine.as_deref(), tab_id),
             space: crate::project::layout_key(machine.as_deref(), workspace_id),

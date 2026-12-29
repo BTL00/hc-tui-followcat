@@ -640,3 +640,120 @@ fn resolve_pane_link_stitches_tui_hard_wrapped_sandbox_paths_and_urls() {
     assert_eq!(resolve_pane_link(&vt4, 10, 6), None);
     assert_eq!(parse_file_uri("sandbox:/mnt/data/skill187/"), None);
 }
+
+#[test]
+fn hard_wrap_stitching_preserves_complete_urls_independent_paths_and_uri_scheme_breaks() {
+    // 1. Complete URL flush at column 40 followed by ordinary prose must NOT stitch.
+    let mut vt_url = hc_vt::Vt::new(40, 10, 1024);
+    vt_url.feed(
+        concat!(
+            "                 https://example.org/api\r\n",
+            "Next steps\r\n",
+            "                 https://example.org/api\r\n",
+            "?page=2&sort=asc\r\n",
+            "saved /home/alice/projects/demo/docs.png\r\n",
+            "src/main.rs\r\n",
+            "saved /home/alice/projects/demo/docs.png\r\n",
+            ":42\r\n",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 25, 0),
+        Some(ResolvedLink::Web("https://example.org/api".into())),
+        "complete URL at column edge must stay untouched"
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 1, 1),
+        None,
+        "prose on next line must not resolve as part of preceding URL"
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 25, 2),
+        Some(ResolvedLink::Web(
+            "https://example.org/api?page=2&sort=asc".into()
+        )),
+        "explicit query continuation at column edge still stitches"
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 3, 3),
+        Some(ResolvedLink::Web(
+            "https://example.org/api?page=2&sort=asc".into()
+        ))
+    );
+    // Two independent paths flush at column edge stay separate on both sides.
+    assert_eq!(
+        resolve_pane_link(&vt_url, 20, 4),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/docs.png".into(),
+            path: "/home/alice/projects/demo/docs.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 4, 5),
+        Some(ResolvedLink::File(FileLink {
+            raw: "src/main.rs".into(),
+            path: "src/main.rs".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    // Explicit `:42` location suffix after a flush complete path still stitches.
+    assert_eq!(
+        resolve_pane_link(&vt_url, 20, 6),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/docs.png:42".into(),
+            path: "/home/alice/projects/demo/docs.png".into(),
+            line: Some(42),
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt_url, 1, 7),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/docs.png:42".into(),
+            path: "/home/alice/projects/demo/docs.png".into(),
+            line: Some(42),
+            end_line: None,
+            column: None,
+        }))
+    );
+
+    // 2. Incomplete URI scheme boundaries (`sandbox:`, `file:`, `https:`)
+    //    stitch cleanly on clicks to either side of the newline.
+    let mut vt_scheme = hc_vt::Vt::new(40, 6, 1024);
+    vt_scheme.feed(
+        concat!(
+            "see sandbox:\r\n",
+            "  /mnt/data/file.png done\r\n",
+            "web https:\r\n",
+            "  //example.org/docs/guide ok\r\n",
+        )
+        .as_bytes(),
+    );
+    for (col, row) in [(6, 0), (8, 1)] {
+        assert_eq!(
+            resolve_pane_link(&vt_scheme, col, row),
+            Some(ResolvedLink::File(FileLink {
+                raw: "sandbox:/mnt/data/file.png".into(),
+                path: "/mnt/data/file.png".into(),
+                line: None,
+                end_line: None,
+                column: None,
+            })),
+            "sandbox: scheme-boundary stitch failed at ({col}, {row})"
+        );
+    }
+    for (col, row) in [(6, 2), (8, 3)] {
+        assert_eq!(
+            resolve_pane_link(&vt_scheme, col, row),
+            Some(ResolvedLink::Web("https://example.org/docs/guide".into())),
+            "https: scheme-boundary stitch failed at ({col}, {row})"
+        );
+    }
+}

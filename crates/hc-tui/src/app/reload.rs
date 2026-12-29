@@ -125,6 +125,11 @@ impl App {
             || previous.pane_outer_borders != next.pane_outer_borders
             || previous.pane_scrollbars != next.pane_scrollbars;
         self.shell = next;
+        if previous.attach_history_lines != self.shell.attach_history_lines
+            || previous.scrollback_limit_bytes != self.shell.scrollback_limit_bytes
+        {
+            self.apply_scrollback_budgets();
+        }
         self.project_cache
             .set_popup_orphans(self.shell.open_no_parent_workers_as_popup);
         if chrome_geometry_changed {
@@ -160,6 +165,30 @@ impl App {
         self.pane.set_kitty_graphics(enabled);
         for observer in self.observers.values_mut() {
             observer.set_kitty_graphics(enabled);
+        }
+    }
+
+    /// Propagates reloaded `[advanced]` scrollback budgets to existing panes
+    /// for subsequent cold attaches and VT creations without rebuilding live VTs.
+    fn apply_scrollback_budgets(&mut self) {
+        let history = self.shell.attach_history_lines;
+        let bytes = self.shell.scrollback_limit_bytes;
+        let apply = |pane: &mut pane::Pane| {
+            pane.set_attach_history(history);
+            pane.set_scrollback_bytes(bytes);
+        };
+        apply(&mut self.pane);
+        for observer in self.observers.values_mut() {
+            apply(observer);
+        }
+        for lease in self.size_leases.values_mut() {
+            apply(lease);
+        }
+        if let Some(popup) = self.popup.as_mut() {
+            apply(&mut popup.pane);
+        }
+        if let Some(peek) = self.peek.as_mut() {
+            apply(&mut peek.pane);
         }
     }
 }

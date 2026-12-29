@@ -52,13 +52,19 @@ impl App {
             self.show_notice("Unavailable", "Worktree actions need a focused workspace");
             return;
         };
-        self.begin_worktree_action_for(action, &workspace_id);
+        let endpoint = self.projection.active_endpoint_id.clone();
+        self.begin_worktree_action_for(&endpoint, action, &workspace_id);
     }
 
-    /// The context-menu entry targets an explicit workspace. New/open
-    /// start from the repo parent; remove only applies to a linked
-    /// worktree (the reference's gates, herdr-app's linked-only rule).
-    pub(super) fn begin_worktree_action_for(&mut self, action: KeybindAction, workspace_id: &str) {
+    /// The context-menu entry targets an explicit workspace within its owning
+    /// endpoint. New/open start from the repo parent; remove only applies to a
+    /// linked worktree (the reference's gates, herdr-app's linked-only rule).
+    pub(super) fn begin_worktree_action_for(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        action: KeybindAction,
+        workspace_id: &str,
+    ) {
         if self.worktree.is_some() || self.worktree_pending.is_some() {
             return;
         }
@@ -66,7 +72,7 @@ impl App {
             self.show_notice("Unavailable", "Worktree actions need a connected core");
             return;
         };
-        let endpoint = self.projection.active_endpoint_id.clone();
+        let endpoint = endpoint_id.clone();
         let kind = match action {
             KeybindAction::NewWorktree => WorktreeKind::New,
             KeybindAction::OpenWorktree => WorktreeKind::Open,

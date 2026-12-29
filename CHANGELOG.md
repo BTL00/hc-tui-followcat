@@ -6,6 +6,16 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Revalidate terminal incarnation (`created_ms`) and fresh `herdr-app` workspace membership immediately before every `terminal.kill` in multi-target closes (including the first target), discard queued human input unconditionally on warm-attach incarnation mismatch before cold reopen, and capture image-paste core/incarnation/target-kind at gesture start so terminal restarts during async clipboard reads cannot deliver paths to replacement programs.
+- Replace scalar pending-action counters with an explicit `ActionId`-keyed outstanding-action table scoped by core id, store generation, and lane; supervise every execution lane independently so a single stopped lane immediately retires only its affected pending actions/UI state and surfaces an error notice without stranding other lanes, and retire stale actions cleanly on core switch or store replacement.
+- Hold lifecycle locks across non-blocking `SIGKILL`/`SIGTERM` delivery in the host audio worker and a dedicated installer process supervisor so signals never race with child reaping or PID/PGID reuse; propagate audio worker thread-creation failures without caching a dead worker, perform bounded audio teardown on clean CLI exit, and publish actual backend start timestamps via `PlaybackPoll::Starting` so audio progress never drifts during startup preparation.
+- Bind `SingleFlight` attach publication to a temporary claim lease over a weak live cache so cancelling all waiting attaches after publication and before claiming tears down the unclaimed transport immediately while preserving `shared_rpc` idle caching.
+- Restrict eager `edit_scrollback` temporary-snapshot deletion to positive definitive `terminal.run` refusals (treating undecodable `CallError::Shape` replies and transport errors as ambiguous), add remote-side `.unclaimed` ownership handoff and bounded expiry for orphaned snapshots, route `EditScrollback` on its own dedicated execution lane with end-to-end submission deadlines so slow image uploads never head-of-line block editor launches, and allow `Esc` to cancel pending popups and reap late-spawning terminals.
+- Preserve pre-resize appearance updates (cursor shape and palette overrides) held inside an open `?2026h` synchronized frame ahead of observer replacement paints without presenting an intermediate frame, and gate direct `toggle_lock` bindings through `OverlayPlan` so `UpdateModal`, `Peek`, and `PopupPending` can no longer be bypassed into keyboard lock.
+- Scope workspace rename, worktree context-menu actions, and `layout_edit_on` strictly to their target endpoint when local and remote workspace ids collide; propagate live-reloaded `[advanced]` scrollback budgets to existing panes for future cold attaches without rebuilding live VTs; tighten hard-wrapped link stitching so complete standalone URLs and independent paths on adjacent lines are not merged; and recognize incomplete URI scheme boundaries (`sandbox:`, `file:`, `http:`, `https:`) before trimming trailing punctuation.
+
 ## 0.1.64 — 2026-12-29
 
 ### Added

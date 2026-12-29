@@ -177,6 +177,29 @@ fn char_after(line: &str, byte_idx: usize) -> Option<char> {
     line.get(byte_idx..)?.chars().next()
 }
 
+fn strip_leading_wrappers(text: &str) -> &str {
+    text.trim_start_matches([
+        '(', '[', '{', '`', '"', '\'', '<', '\u{ff08}', '\u{300c}', '\u{3010}',
+    ])
+}
+
+/// Recognizes an incomplete URI scheme ending in `:` BEFORE
+/// `trim_token_wrappers` would strip trailing `:`.
+fn incomplete_uri_scheme(prefix: &str) -> Option<&'static str> {
+    let core = strip_leading_wrappers(prefix);
+    if core.eq_ignore_ascii_case("sandbox:") {
+        Some("sandbox:")
+    } else if core.eq_ignore_ascii_case("file:") {
+        Some("file:")
+    } else if core.eq_ignore_ascii_case("http:") {
+        Some("http:")
+    } else if core.eq_ignore_ascii_case("https:") {
+        Some("https:")
+    } else {
+        None
+    }
+}
+
 fn disqualified_continuation_head(prev_prefix: &str, next_head: &str) -> bool {
     if next_head.is_empty() {
         return true;
@@ -190,11 +213,23 @@ fn disqualified_continuation_head(prev_prefix: &str, next_head: &str) -> bool {
     if next_head.starts_with(['•', '·', '●', '○', '▸', '▾', '│', '┃']) {
         return true;
     }
-    let ends_with_uri_colon = prev_prefix.ends_with(':')
-        && (ends_ascii_ci(prev_prefix, "sandbox:")
-            || ends_ascii_ci(prev_prefix, "file:")
-            || ends_ascii_ci(prev_prefix, "http:")
-            || ends_ascii_ci(prev_prefix, "https:"));
+    let uri_scheme = incomplete_uri_scheme(prev_prefix);
+    let ends_with_uri_colon = uri_scheme.is_some()
+        || (prev_prefix.ends_with(':')
+            && (ends_ascii_ci(prev_prefix, "sandbox:")
+                || ends_ascii_ci(prev_prefix, "file:")
+                || ends_ascii_ci(prev_prefix, "http:")
+                || ends_ascii_ci(prev_prefix, "https:")));
+    if let Some(scheme) = uri_scheme {
+        let valid_slash = match scheme {
+            "http:" | "https:" => next_head.starts_with("//"),
+            "sandbox:" | "file:" => next_head.starts_with('/'),
+            _ => false,
+        };
+        if !valid_slash {
+            return true;
+        }
+    }
     if next_head.starts_with('/') && !ends_with_uri_colon {
         return true;
     }
@@ -262,6 +297,12 @@ fn should_stitch_step(
         return true;
     }
 
+    // Scheme-boundary break (`sandbox:` + `/...`, `file:` + `/...`,
+    // `http(s):` + `//...`): unambiguous continuation already validated above.
+    if incomplete_uri_scheme(accumulated_prefix).is_some() {
+        return true;
+    }
+
     let remaining_cols = cols.saturating_sub(prev_line.last_row_used_cols);
     let next_tok_cols = UnicodeWidthStr::width(next_head);
 
@@ -274,22 +315,34 @@ fn should_stitch_step(
     }
 
     // Evidence C: flush hard column-edge wrap mid-token (no space before break).
-    // Guard against joining an already-complete filename with ordinary prose on
-    // the following line (e.g. `.../index.html` + `successfully`).
+    // Guard against corrupting an already-valid standalone file link or URL
+    // with ordinary prose or an unrelated standalone path on the next line.
     if prev_line.last_row_used_cols >= cols.saturating_sub(1) {
-        let prev_complete = prefix_ends_with_known_file(accumulated_prefix);
-        let next_looks_structural = next_head.contains(['/', '.', ':'])
-            || next_head.ends_with([')', ']', '}'])
-            || combined_completes_extension(accumulated_prefix, next_head);
-        if !prev_complete || next_looks_structural {
-            return true;
+        let prev_complete_file = prefix_ends_with_known_file(accumulated_prefix);
+        if prev_complete_file {
+            return next_head.starts_with(':')
+                || next_head.starts_with("#L")
+                || next_head.starts_with("#l");
         }
+        if prefix_is_complete_url(accumulated_prefix) {
+            if is_independent_file_link(next_head) {
+                return false;
+            }
+            return next_head
+                .starts_with(['/', '?', '&', '#', '%', '=', '+', '~', '.', ':', '-', '_'])
+                || next_head.ends_with([')', ']', '}'])
+                || combined_completes_extension(accumulated_prefix, next_head);
+        }
+        return true;
     }
 
     false
 }
 
 fn looks_like_link_prefix(prefix: &str) -> bool {
+    if incomplete_uri_scheme(prefix).is_some() {
+        return true;
+    }
     let (s, e) = trim_token_wrappers(prefix, 0, prefix.len());
     let core = &prefix[s..e];
     if core.is_empty() {
@@ -305,9 +358,24 @@ fn looks_like_link_prefix(prefix: &str) -> bool {
         || strip_ascii_prefix(core, "https://").is_some()
         || strip_ascii_prefix(core, "file:/").is_some()
         || strip_ascii_prefix(core, "sandbox:/").is_some()
-        || ends_ascii_ci(core, "sandbox:")
-        || ends_ascii_ci(core, "file:")
         || core.contains('/')
+}
+
+fn prefix_is_complete_url(prefix: &str) -> bool {
+    let (s, e) = trim_token_wrappers(prefix, 0, prefix.len());
+    let core = &prefix[s..e];
+    if strip_ascii_prefix(core, "http://").is_none()
+        && strip_ascii_prefix(core, "https://").is_none()
+    {
+        return false;
+    }
+    super::url_at_byte(core, 0).is_some()
+}
+
+fn is_independent_file_link(token: &str) -> bool {
+    let (s, e) = trim_token_wrappers(token, 0, token.len());
+    let core = &token[s..e];
+    !core.is_empty() && super::parse_plain_file_token(core).is_some()
 }
 
 fn has_unclosed_bracket(text: &str) -> bool {

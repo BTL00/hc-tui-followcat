@@ -446,6 +446,7 @@ async fn an_overlay_opened_during_a_drag_ends_it() {
         (
             |app| {
                 app.popup_pending = Some(PopupPending {
+                    action_id: crate::operations::ActionId(1),
                     width: None,
                     height: None,
                     persistent: false,

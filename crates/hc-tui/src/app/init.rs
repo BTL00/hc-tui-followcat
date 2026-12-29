@@ -180,7 +180,7 @@ impl App {
             worktree_pending: None,
             worktree_origin: None,
             actions_submitted: 0,
-            actions_completed: 0,
+            in_flight_non_layout: Default::default(),
             worktree_remove_wait: None,
             menu: None,
             global_menu: None,

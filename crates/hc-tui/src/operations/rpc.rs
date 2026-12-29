@@ -97,7 +97,7 @@ async fn apply_edit(client: &Client, edit: &Edit, document: &mut Document) -> Re
             .await
         {
             Ok(record) => record.state == "finished",
-            Err(error) => error.is_not_found() || error.is_kind("removed"),
+            Err(error) => is_gone(&error),
         };
         if !confirmed {
             // An extra live or unverified leaf means the topology cannot match.
@@ -436,9 +436,10 @@ pub(super) async fn run(
     }
 }
 
-/// The core's tombstone reply for a terminal it already removed.
-pub(super) fn gone(error: &str) -> bool {
-    error.contains("not_found") || error.contains("removed")
+/// The core's typed RPC reply for a terminal it already removed. Never matches
+/// transport, timeout, or protocol errors by substring.
+pub(super) fn is_gone(error: &CallError) -> bool {
+    error.is_not_found() || error.is_kind("removed")
 }
 
 /// Best-effort `terminal.rm` after an explicit close/kill — removes the
@@ -459,9 +460,7 @@ pub(super) async fn rm_after_kill(client: &Client, terminal: &str) -> Result<(),
         .await
     {
         Ok(_) => Ok(()),
-        Err(error) if error.is_not_found() || error.is_kind("live") || gone(&error.to_string()) => {
-            Ok(())
-        }
+        Err(error) if is_gone(&error) || error.is_kind("live") => Ok(()),
         Err(error) => Err(error.to_string()),
     }
 }

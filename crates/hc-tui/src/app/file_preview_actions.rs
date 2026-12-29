@@ -158,15 +158,15 @@ impl App {
                 rows: geometry.terminal_rows,
             });
         }
-        self.popup_pending = Some(PopupPending {
-            width,
-            height,
-            persistent: false,
-            owner: String::new(),
-            command: String::new(),
-        });
-        if !self.try_submit_action(Action::RunPopup { params }) {
-            self.popup_pending = None;
+        if let Some(action_id) = self.try_submit_action(Action::RunPopup { params }) {
+            self.popup_pending = Some(PopupPending {
+                action_id,
+                width,
+                height,
+                persistent: false,
+                owner: String::new(),
+                command: String::new(),
+            });
         }
     }
 

@@ -64,7 +64,11 @@ async fn every_final_operation_result_reconciles_skipped_focus_without_another_p
                 ..Default::default()
             }),
         );
-        app.on_operation(Some(result));
+        app.on_operation(Some(crate::operations::Completion {
+            id: crate::operations::ActionId(1),
+            core: "id-host-a".into(),
+            result,
+        }));
         assert_eq!(app.focused.as_deref(), Some("t2"));
     }
 }
@@ -332,4 +336,100 @@ async fn close_workspace_scopes_to_target_endpoint_when_workspace_ids_collide() 
         vec!["box/r1"]
     );
     assert!(app.close_membership_valid(action));
+}
+
+#[tokio::test]
+async fn non_layout_actions_do_not_stall_layout_and_unrelated_errors_preserve_pending_state() {
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    pending(&mut app);
+    app.set_operations(Arc::new(|| Box::pin(std::future::pending())));
+
+    // 1. A non-layout action counts in `pending_actions` but NOT `pending_layout_actions()`.
+    let bg_id = app
+        .try_submit_action(crate::operations::Action::Machine(
+            crate::operations::MachineOp::Connect {
+                machine: "host-b".into(),
+            },
+        ))
+        .expect("background action submitted");
+    assert_eq!(app.pending_actions, 1);
+    assert_eq!(app.pending_layout_actions(), 0);
+
+    // 2. Arm a confirmed `sizing.pending_effect`, then deliver an unrelated failure:
+    // `pending_effect` must survive.
+    app.sizing.record_written(
+        crate::operations::ActionId(90),
+        "id-host-a".into(),
+        crate::operations::LocalLayoutEffect {
+            focus: Some("t3".into()),
+            claim_focus: true,
+            geometry_changed: true,
+            ..Default::default()
+        },
+    );
+    assert!(app.sizing.pending_effect.is_some());
+    app.on_operation(Some(crate::operations::Completion {
+        id: bg_id,
+        core: "id-host-a".into(),
+        result: Err("connect failed".into()),
+    }));
+    assert!(
+        app.sizing.pending_effect.is_some(),
+        "unrelated failed action must not clear sizing.pending_effect"
+    );
+
+    // 3. Arm a pending ephemeral popup and a machine login on an explicit ActionId:
+    // an error for a different ActionId must leave both intact; an error for the
+    // matching ActionId clears both.
+    app.view.machines = Some(vec![crate::sidebar::fixture::machine("host-c", "offline")]);
+    app.refresh_projection();
+    app.log_in_or_connect("host-c".into());
+    let login_id = app
+        .popup_pending
+        .as_ref()
+        .expect("login popup armed")
+        .action_id;
+    assert!(app.machine_login.is_some());
+
+    app.on_operation(Some(crate::operations::Completion {
+        id: crate::operations::ActionId(login_id.0 + 99),
+        core: "id-host-a".into(),
+        result: Err("unrelated lane error".into()),
+    }));
+    assert!(
+        app.popup_pending.is_some(),
+        "unrelated error must not clear popup_pending"
+    );
+    assert!(
+        app.machine_login.is_some(),
+        "unrelated error must not clear machine_login"
+    );
+
+    app.on_operation(Some(crate::operations::Completion {
+        id: login_id,
+        core: "id-host-a".into(),
+        result: Err("login popup failed".into()),
+    }));
+    assert!(app.popup_pending.is_none());
+    assert!(app.machine_login.is_none());
+}
+
+#[tokio::test]
+async fn refused_popup_and_float_submissions_never_strand_popup_pending() {
+    let mut app = app_with_spaces(&[("t1", "work")]);
+    pending(&mut app);
+    // No operations store -> every `try_submit_action` refuses immediately.
+    assert!(app.operations.is_none());
+
+    app.run_custom_command(&super::floats::ephemeral("cat"));
+    assert!(
+        app.popup_pending.is_none(),
+        "refused ephemeral popup must not strand popup_pending"
+    );
+
+    app.run_custom_command(&super::floats::command("exec \"${SHELL:-sh}\""));
+    assert!(
+        app.popup_pending.is_none(),
+        "refused persistent float must not strand popup_pending"
+    );
 }

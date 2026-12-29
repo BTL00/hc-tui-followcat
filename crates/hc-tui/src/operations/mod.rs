@@ -249,6 +249,48 @@ pub enum Action {
     },
 }
 
+/// Monotonic identifier assigned to every submitted operation so completions
+/// across concurrent lanes always correlate to their exact initiating state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ActionId(pub u64);
+
+/// Execution lane inside [`Store`]: interactive layout/control actions never
+/// stall behind slow git worktree operations or multi-megabyte transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Interactive,
+    Worktree,
+    Transfer,
+}
+
+impl Action {
+    pub fn lane(&self) -> Lane {
+        match self {
+            Action::WorktreePrepare { .. }
+            | Action::WorktreeAdd { .. }
+            | Action::WorktreeRecheck { .. }
+            | Action::WorktreeRemove { .. } => Lane::Worktree,
+            Action::PutImage { .. } | Action::EditScrollback { .. } => Lane::Transfer,
+            _ => Lane::Interactive,
+        }
+    }
+
+    /// Whether this action mutates the shared layout document (`hc-tui`) and
+    /// therefore must pause focus/geometry settling until it completes.
+    pub fn affects_layout(&self) -> bool {
+        matches!(
+            self,
+            Action::Edit(_)
+                | Action::Create(_)
+                | Action::Close { .. }
+                | Action::RenameSpace { .. }
+                | Action::MoveSpaces(_)
+                | Action::PeekKeep { .. }
+                | Action::Forget { .. }
+        )
+    }
+}
+
 /// What the remove confirmation showed. A re-check that finds more risk
 /// than this asks for consent again instead of removing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -291,10 +333,11 @@ pub enum Outcome {
     Written(Box<Written>),
     Ran(String, u64),
     Done,
-    /// A `terminal.put` landed: the terminal it wrote beside plus the
-    /// path the core returned.
+    /// A `terminal.put` landed: the terminal it wrote beside, its verified
+    /// incarnation (`created_ms`), plus the path the core returned.
     Put {
         terminal: String,
+        created_ms: u64,
         path: String,
     },
     /// A `machine.connect` (or `machine.block`) succeeded on `core`; the UI
@@ -360,8 +403,16 @@ pub enum MachineOp {
 }
 
 pub struct Request {
+    pub id: ActionId,
     pub core: String,
     pub action: Action,
+}
+
+/// One completed operation paired with its submitting [`ActionId`] and core id.
+pub struct Completion {
+    pub id: ActionId,
+    pub core: String,
+    pub result: Result<Outcome, String>,
 }
 
 pub struct Written {
@@ -378,18 +429,18 @@ pub struct Written {
 }
 
 pub struct Store {
-    send: mpsc::Sender<Request>,
-    pub results: mpsc::Receiver<Result<Outcome, String>>,
-    task: JoinHandle<()>,
+    interactive: mpsc::Sender<Request>,
+    worktree: mpsc::Sender<Request>,
+    transfer: mpsc::Sender<Request>,
+    pub results: mpsc::Receiver<Completion>,
+    tasks: [JoinHandle<()>; 3],
 }
 
 /// The per-action deadline: `PutImage` pushes up to ~11 MB of base64
 /// through the link, so it borrows the protocol call-timeout scale
 /// (hc-proto's `CALL_TIMEOUT` = 120 s) instead of the interactive
-/// default. `WorktreeAdd` checks out a whole tree on the machine.
-/// ceiling: the store runs one action at a time, so a slow checkout
-/// queues other actions behind it; the upgrade path is a dedicated
-/// worktree lane like the branch probe's.
+/// default. `WorktreeAdd` checks out a whole tree on the machine, and runs
+/// on its own lane so interactive layout/control actions never queue behind it.
 fn action_deadline(action: &Action) -> std::time::Duration {
     match action {
         Action::Create(creation) if creation.register_herdr_app => {
@@ -405,38 +456,72 @@ fn action_deadline(action: &Action) -> std::time::Duration {
     }
 }
 
+fn spawn_lane(
+    open: OpenRpc,
+    mut receive: mpsc::Receiver<Request>,
+    result_tx: mpsc::Sender<Completion>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut client = None;
+        while let Some(request) = receive.recv().await {
+            let id = request.id;
+            let core = request.core.clone();
+            let work = tokio::time::timeout(
+                action_deadline(&request.action),
+                rpc::run(&open, &mut client, request),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
+            });
+            if work.is_err() {
+                client = None;
+            }
+            if result_tx
+                .send(Completion {
+                    id,
+                    core,
+                    result: work,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
 impl Store {
     pub fn new(open: OpenRpc) -> Self {
-        let (send, mut receive) = mpsc::channel::<Request>(16);
-        let (result, results) = mpsc::channel(16);
-        let task = tokio::spawn(async move {
-            let mut client = None;
-            while let Some(request) = receive.recv().await {
-                let work = tokio::time::timeout(
-                    action_deadline(&request.action),
-                    rpc::run(&open, &mut client, request),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
-                });
-                if work.is_err() {
-                    client = None;
-                }
-                if result.send(work).await.is_err() {
-                    break;
-                }
-            }
-        });
+        // Production passes `hc_proto::client::shared_rpc`, so all three lanes
+        // share one framed connection; single-wire unit tests pass a direct
+        // opener so dropping `client` on failure closes the wire cleanly.
+        let (interactive_tx, interactive_rx) = mpsc::channel::<Request>(16);
+        let (worktree_tx, worktree_rx) = mpsc::channel::<Request>(8);
+        let (transfer_tx, transfer_rx) = mpsc::channel::<Request>(8);
+        let (result_tx, results) = mpsc::channel(32);
+        let tasks = [
+            spawn_lane(open.clone(), interactive_rx, result_tx.clone()),
+            spawn_lane(open.clone(), worktree_rx, result_tx.clone()),
+            spawn_lane(open, transfer_rx, result_tx),
+        ];
         Self {
-            send,
+            interactive: interactive_tx,
+            worktree: worktree_tx,
+            transfer: transfer_tx,
             results,
-            task,
+            tasks,
         }
     }
 
     pub fn submit(&self, request: Request) -> Result<(), String> {
-        self.send
+        let sender = match request.action.lane() {
+            Lane::Interactive => &self.interactive,
+            Lane::Worktree => &self.worktree,
+            Lane::Transfer => &self.transfer,
+        };
+        sender
             .try_send(request)
             .map_err(|_| "Actions are busy; try again after the pending action finishes".into())
     }
@@ -444,7 +529,9 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 

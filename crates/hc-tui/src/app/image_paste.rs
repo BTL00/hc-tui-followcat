@@ -403,16 +403,31 @@ impl App {
 
     /// The `terminal.put` result: paste the written path through the
     /// normal pane paste — bracketed only when the program asked —
-    /// unless the target moved while the upload ran, in which case the
-    /// path surfaces as a notice instead of typing into the wrong pane.
-    pub(super) fn on_image_put(&mut self, terminal: &str, path: &str) {
+    /// unless the target moved or its terminal incarnation (`created_ms`)
+    /// changed while the upload ran, in which case the path surfaces as a
+    /// notice instead of typing into the wrong pane or replacement process.
+    pub(super) fn on_image_put(&mut self, terminal: &str, created_ms: u64, path: &str) {
         match self.clipboard_image_target() {
-            Some(ImagePasteTarget::Pane(current)) if current == terminal => {
+            Some(ImagePasteTarget::Pane(current))
+                if current == terminal
+                    && self
+                        .view
+                        .inventory
+                        .get(terminal)
+                        .is_some_and(|t| t.created_ms == created_ms) =>
+            {
                 self.reset_displayed_scroll();
                 self.pane.paste(path.as_bytes());
             }
             Some(ImagePasteTarget::Popup(current)) if current == terminal => {
-                if let Some(popup) = self.popup.as_mut() {
+                if let Some(popup) = self.popup.as_mut().filter(|popup| {
+                    popup.created_ms == created_ms
+                        && self
+                            .view
+                            .inventory
+                            .get(terminal)
+                            .is_none_or(|t| t.created_ms == created_ms)
+                }) {
                     popup.pane.paste(path.as_bytes());
                 } else {
                     self.show_notice("Image uploaded", path);

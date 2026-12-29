@@ -1,8 +1,11 @@
 //! Secondary actions `rpc::run` dispatches after its capability gate:
 //! everything that is not a shared-layout read or the close group.
-use super::rpc::{gone, rm_after_kill, update};
+use super::rpc::{is_gone, rm_after_kill, update};
 use super::*;
-use hc_proto::{client::Client, terminal::TerminalParams};
+use hc_proto::{
+    client::{CallError, Client},
+    terminal::TerminalParams,
+};
 use serde_json::json;
 
 pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcome, String> {
@@ -103,7 +106,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             created_ms,
             text,
         } => {
-            verify_incarnation(client, &terminal, created_ms, "Send").await?;
+            verify_incarnation(client, &terminal, created_ms, "Send")
+                .await
+                .map_err(VerifyError::into_message)?;
             client
                 .call(
                     "terminal.send",
@@ -117,7 +122,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             terminal,
             created_ms,
         } => {
-            verify_incarnation(client, &terminal, created_ms, "Interrupt").await?;
+            verify_incarnation(client, &terminal, created_ms, "Interrupt")
+                .await
+                .map_err(VerifyError::into_message)?;
             client
                 .call("terminal.interrupt", Some(json!({"terminal":terminal})))
                 .await
@@ -128,7 +135,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             terminal,
             created_ms,
         } => {
-            verify_incarnation(client, &terminal, created_ms, "Keep").await?;
+            verify_incarnation(client, &terminal, created_ms, "Keep")
+                .await
+                .map_err(VerifyError::into_message)?;
             client
                 .call(
                     "terminal.keep",
@@ -142,7 +151,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             terminal,
             created_ms,
         } => {
-            verify_incarnation(client, &terminal, created_ms, "Park").await?;
+            verify_incarnation(client, &terminal, created_ms, "Park")
+                .await
+                .map_err(VerifyError::into_message)?;
             client
                 .call(
                     "terminal.label",
@@ -165,8 +176,10 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             allow_gone,
         } => {
             match verify_incarnation(client, &terminal, created_ms, "Kill").await {
-                Err(error) if allow_gone && gone(&error) => return Ok(Outcome::Done),
-                result => result?,
+                Err(VerifyError::Call(ref error)) if allow_gone && is_gone(error) => {
+                    return Ok(Outcome::Done);
+                }
+                result => result.map_err(VerifyError::into_message)?,
             }
             match client
                 .terminal_kill(TerminalParams {
@@ -176,7 +189,7 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
                 .await
             {
                 Ok(_) => {}
-                Err(error) if allow_gone && error.is_not_found() => return Ok(Outcome::Done),
+                Err(error) if allow_gone && is_gone(&error) => return Ok(Outcome::Done),
                 Err(error) => return Err(error.to_string()),
             }
             rm_after_kill(client, &terminal).await?;
@@ -254,7 +267,9 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             order,
             promotion,
         } => {
-            verify_incarnation(client, &terminal, created_ms, "Keep").await?;
+            verify_incarnation(client, &terminal, created_ms, "Keep")
+                .await
+                .map_err(VerifyError::into_message)?;
             super::keep::run(client, (edit, terminal), labels, order, promotion).await
         }
         Action::PutImage {
@@ -276,13 +291,19 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             if !pieces_ok && let Some(reason) = capabilities.explain_unavailable("terminal.put") {
                 return Err(reason);
             }
-            verify_incarnation(client, &terminal, created_ms, "Image paste").await?;
+            verify_incarnation(client, &terminal, created_ms, "Image paste")
+                .await
+                .map_err(VerifyError::into_message)?;
             let path = if pieces_ok {
                 put_pieces(client, &terminal, &name, &bytes).await?
             } else {
                 put_whole(client, &terminal, &name, &bytes).await?
             };
-            Ok(Outcome::Put { terminal, path })
+            Ok(Outcome::Put {
+                terminal,
+                created_ms,
+                path,
+            })
         }
         Action::Edit(_) | Action::Create(_) | Action::Close { .. } | Action::Forget { .. } => {
             unreachable!("dispatched in rpc::run")
@@ -428,6 +449,20 @@ pub(super) fn send_failure(error: hc_proto::client::CallError) -> String {
     }
 }
 
+pub(super) enum VerifyError {
+    Call(CallError),
+    Replaced(String),
+}
+
+impl VerifyError {
+    fn into_message(self) -> String {
+        match self {
+            VerifyError::Call(e) => e.to_string(),
+            VerifyError::Replaced(msg) => msg,
+        }
+    }
+}
+
 /// The incarnation check the reference performs for rename/close:
 /// `terminal.get` must return the same `created_ms` the menu saw, so a
 /// stale menu never acts on a replacement terminal.
@@ -436,16 +471,18 @@ pub(super) async fn verify_incarnation(
     terminal: &str,
     created_ms: u64,
     what: &str,
-) -> Result<(), String> {
+) -> Result<(), VerifyError> {
     let current = client
         .terminal_get(TerminalParams {
             terminal: terminal.into(),
             caller: None,
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(VerifyError::Call)?;
     if current.created_ms != created_ms {
-        return Err(format!("{what} target was replaced; reopen the menu"));
+        return Err(VerifyError::Replaced(format!(
+            "{what} target was replaced; reopen the menu"
+        )));
     }
     Ok(())
 }

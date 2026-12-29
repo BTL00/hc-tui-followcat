@@ -275,10 +275,14 @@ pub struct App {
     worktree_pending: Option<worktree::WorktreeStep>,
     /// The core and endpoint the running worktree action started on.
     worktree_origin: Option<worktree::WorktreeOrigin>,
-    /// Store requests submitted / answered, in order: ties a result to
-    /// the request that produced it.
+    /// Monotonic counter issuing [`crate::operations::ActionId`] for each
+    /// submitted store request so out-of-order multi-lane completions correlate
+    /// explicitly by id.
     actions_submitted: u64,
-    actions_completed: u64,
+    /// In-flight submitted action ids that do NOT mutate the shared layout
+    /// document (worktree/transfer/popup/machine/agent ops), subtracted from
+    /// `pending_actions` so background work never pauses layout/focus settling.
+    in_flight_non_layout: std::collections::BTreeSet<crate::operations::ActionId>,
     /// The remove action's close-and-wait state between the confirm and
     /// the git removal.
     worktree_remove_wait: Option<worktree_remove::RemoveWait>,

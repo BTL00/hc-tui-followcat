@@ -56,6 +56,7 @@ async fn rename_space_writes_the_adoption_name_through_cas() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap()
         .unwrap_written();
     assert_eq!(written.version, 4);
@@ -92,6 +93,7 @@ async fn rename_space_records_an_adoption_for_a_cwd_workspace() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap()
         .unwrap_written();
     server.await.unwrap();
@@ -178,6 +180,7 @@ async fn workspace_creation_runs_a_kept_labelled_terminal_and_records_its_adopti
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap()
         .unwrap_written();
     assert_eq!(written.version, 1);
@@ -254,6 +257,7 @@ async fn workspace_close_kills_each_member_and_persists_after_every_kill() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap()
         .unwrap_written();
     assert_eq!(written.version, 2);
@@ -316,6 +320,7 @@ async fn close_prevalidates_all_targets_before_killing_the_first() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .err()
         .unwrap();
     assert!(err.contains("replaced"), "{err}");
@@ -374,6 +379,7 @@ async fn close_removes_the_record_after_kill_when_rm_is_offered() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap()
         .unwrap_written();
     server.await.unwrap();
@@ -405,7 +411,8 @@ async fn kill_removes_the_record_and_tolerates_rm_not_found() {
     let out = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .result;
     assert!(matches!(out.unwrap(), Outcome::Done));
     server.await.unwrap();
 }
@@ -434,7 +441,8 @@ async fn kill_allow_gone_accepts_an_already_removed_terminal() {
     let out = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .result;
     assert!(matches!(out.unwrap(), Outcome::Done));
     server.await.unwrap();
 }
@@ -482,6 +490,7 @@ async fn edit_scrollback_cleans_up_temp_file_on_definitive_run_refusal() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .err()
         .unwrap();
     assert!(err.contains("Scrollback editor popup failed"), "{err}");

@@ -18,12 +18,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-struct Slot<T, E> {
+struct Slot<T, E, L> {
     next_id: u64,
-    stage: Stage<T, E>,
+    stage: Stage<T, E, L>,
 }
 
-enum Stage<T, E> {
+enum Stage<T, E, L> {
     Empty,
     Connecting {
         id: u64,
@@ -31,15 +31,15 @@ enum Stage<T, E> {
         abort: AbortHandle,
         waiters: usize,
     },
-    Live(T),
+    Live(L),
 }
 
-pub(crate) struct SingleFlight<T, E, C> {
+pub(crate) struct SingleFlight<T, E, C, L = T> {
     connect: Arc<C>,
-    slot: Arc<Mutex<Slot<T, E>>>,
+    slot: Arc<Mutex<Slot<T, E, L>>>,
 }
 
-impl<T, E, C> SingleFlight<T, E, C> {
+impl<T, E, C, L> SingleFlight<T, E, C, L> {
     pub(crate) fn new(connect: C) -> Self {
         Self {
             connect: Arc::new(connect),
@@ -54,7 +54,7 @@ impl<T, E, C> SingleFlight<T, E, C> {
         &self.connect
     }
 
-    pub(crate) fn with_live<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+    pub(crate) fn with_live<R>(&self, f: impl FnOnce(&L) -> R) -> Option<R> {
         match &lock(&self.slot).stage {
             Stage::Live(val) => Some(f(val)),
             _ => None,
@@ -62,15 +62,18 @@ impl<T, E, C> SingleFlight<T, E, C> {
     }
 }
 
-impl<T, E, C> SingleFlight<T, E, C>
+impl<T, E, C, L> SingleFlight<T, E, C, L>
 where
     T: Clone + Send + Sync + 'static,
+    L: Send + Sync + 'static,
     E: Send + Sync + 'static,
     C: Send + Sync + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_or_connect<Open, OpenFut>(
         &self,
-        is_live: fn(&T) -> bool,
+        from_live: fn(&L) -> Option<T>,
+        to_live: fn(&T) -> L,
         check_drift: fn(&C) -> Result<(), E>,
         open: Open,
         clone_err: fn(&E) -> E,
@@ -90,7 +93,34 @@ where
                 return Err(err);
             }
             match &mut slot.stage {
-                Stage::Live(val) if is_live(val) => return Ok(val.clone()),
+                Stage::Live(live) => {
+                    if let Some(val) = from_live(live) {
+                        return Ok(val);
+                    }
+                    // Cached entry died or lost its last claim; rebuild once.
+                    slot.next_id = slot.next_id.wrapping_add(1);
+                    let id = slot.next_id;
+                    let (tx, rx) = watch::channel::<Option<Result<T, E>>>(None);
+                    let connect = Arc::clone(&self.connect);
+                    let slot_weak = Arc::downgrade(&self.slot);
+                    let handle = spawn_attempt(
+                        id,
+                        connect,
+                        slot_weak,
+                        tx,
+                        to_live,
+                        check_drift,
+                        open,
+                        on_discard,
+                    );
+                    slot.stage = Stage::Connecting {
+                        id,
+                        outcome: rx.clone(),
+                        abort: handle.abort_handle(),
+                        waiters: 1,
+                    };
+                    (id, rx)
+                }
                 Stage::Connecting {
                     id,
                     outcome,
@@ -100,53 +130,26 @@ where
                     *waiters += 1;
                     (*id, outcome.clone())
                 }
-                Stage::Live(_) | Stage::Empty => {
+                Stage::Empty => {
                     slot.next_id = slot.next_id.wrapping_add(1);
                     let id = slot.next_id;
                     let (tx, rx) = watch::channel::<Option<Result<T, E>>>(None);
                     let connect = Arc::clone(&self.connect);
                     let slot_weak = Arc::downgrade(&self.slot);
-                    let handle = tokio::spawn(async move {
-                        let result = open(Arc::clone(&connect)).await;
-                        let Some(slot_arc) = slot_weak.upgrade() else {
-                            if let Ok(val) = result {
-                                on_discard(val);
-                            }
-                            return;
-                        };
-                        let discard = {
-                            let mut slot = lock(&slot_arc);
-                            let still_current = matches!(slot.stage, Stage::Connecting { id: cur, .. } if cur == id);
-                            if !still_current {
-                                result.ok()
-                            } else if let Err(drift_err) = check_drift(&connect) {
-                                slot.stage = Stage::Empty;
-                                let _ = tx.send(Some(Err(drift_err)));
-                                result.ok()
-                            } else {
-                                match result {
-                                    Ok(val) => {
-                                        slot.stage = Stage::Live(val.clone());
-                                        let _ = tx.send(Some(Ok(val)));
-                                        None
-                                    }
-                                    Err(err) => {
-                                        slot.stage = Stage::Empty;
-                                        let _ = tx.send(Some(Err(err)));
-                                        None
-                                    }
-                                }
-                            }
-                        };
-                        if let Some(val) = discard {
-                            on_discard(val);
-                        }
-                    });
-                    let abort = handle.abort_handle();
+                    let handle = spawn_attempt(
+                        id,
+                        connect,
+                        slot_weak,
+                        tx,
+                        to_live,
+                        check_drift,
+                        open,
+                        on_discard,
+                    );
                     slot.stage = Stage::Connecting {
                         id,
                         outcome: rx.clone(),
-                        abort,
+                        abort: handle.abort_handle(),
                         waiters: 1,
                     };
                     (id, rx)
@@ -186,12 +189,70 @@ where
     }
 }
 
-struct WaiterGuard<T, E> {
-    slot: Arc<Mutex<Slot<T, E>>>,
+#[allow(clippy::too_many_arguments)]
+fn spawn_attempt<T, E, C, L, Open, OpenFut>(
+    id: u64,
+    connect: Arc<C>,
+    slot_weak: std::sync::Weak<Mutex<Slot<T, E, L>>>,
+    tx: watch::Sender<Option<Result<T, E>>>,
+    to_live: fn(&T) -> L,
+    check_drift: fn(&C) -> Result<(), E>,
+    open: Open,
+    on_discard: fn(T),
+) -> tokio::task::JoinHandle<()>
+where
+    T: Clone + Send + Sync + 'static,
+    L: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    C: Send + Sync + 'static,
+    Open: FnOnce(Arc<C>) -> OpenFut + Send + 'static,
+    OpenFut: Future<Output = Result<T, E>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = open(Arc::clone(&connect)).await;
+        let Some(slot_arc) = slot_weak.upgrade() else {
+            if let Ok(val) = result {
+                on_discard(val);
+            }
+            return;
+        };
+        let discard = {
+            let mut slot = lock(&slot_arc);
+            let still_current =
+                matches!(slot.stage, Stage::Connecting { id: cur, .. } if cur == id);
+            if !still_current {
+                result.ok()
+            } else if let Err(drift_err) = check_drift(&connect) {
+                slot.stage = Stage::Empty;
+                let _ = tx.send(Some(Err(drift_err)));
+                result.ok()
+            } else {
+                match result {
+                    Ok(val) => {
+                        slot.stage = Stage::Live(to_live(&val));
+                        let _ = tx.send(Some(Ok(val)));
+                        None
+                    }
+                    Err(err) => {
+                        slot.stage = Stage::Empty;
+                        let _ = tx.send(Some(Err(err)));
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(val) = discard {
+            on_discard(val);
+        }
+    })
+}
+
+struct WaiterGuard<T, E, L> {
+    slot: Arc<Mutex<Slot<T, E, L>>>,
     id: u64,
 }
 
-impl<T, E> Drop for WaiterGuard<T, E> {
+impl<T, E, L> Drop for WaiterGuard<T, E, L> {
     fn drop(&mut self) {
         let abort = {
             let mut slot = lock(&self.slot);
@@ -216,7 +277,7 @@ impl<T, E> Drop for WaiterGuard<T, E> {
     }
 }
 
-impl<T, E, C> Drop for SingleFlight<T, E, C> {
+impl<T, E, C, L> Drop for SingleFlight<T, E, C, L> {
     fn drop(&mut self) {
         let abort = {
             let mut slot = lock(&self.slot);
@@ -256,7 +317,8 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 flight
                     .get_or_connect(
-                        |_| true,
+                        |v| Some(*v),
+                        |v| *v,
                         |_| Ok(()),
                         move |_| async move {
                             let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -307,7 +369,8 @@ mod tests {
         let attempts2 = Arc::clone(&attempts);
         let val = flight
             .get_or_connect(
-                |_| true,
+                |v| Some(*v),
+                |v| *v,
                 |_| Ok(()),
                 move |_| async move { Ok(attempts2.fetch_add(1, Ordering::SeqCst) + 1) },
                 Clone::clone,
@@ -335,7 +398,8 @@ mod tests {
             tokio::spawn(async move {
                 flight
                     .get_or_connect(
-                        |_| true,
+                        |v| Some(*v),
+                        |v| *v,
                         |_| Ok(()),
                         move |_| async move {
                             let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -390,7 +454,8 @@ mod tests {
         let s = Arc::clone(&started);
         let waiter = tokio::spawn(async move {
             f.get_or_connect(
-                |_| true,
+                |v| Some(*v),
+                |v| *v,
                 |_| Ok(()),
                 move |_| async move {
                     let _flag = DropFlag(d);
@@ -421,7 +486,8 @@ mod tests {
         // Slot must be cleared so a subsequent caller starts a fresh attempt.
         let val = flight
             .get_or_connect(
-                |_| true,
+                |v| Some(*v),
+                |v| *v,
                 |_| Ok(()),
                 |_| async { Ok(42) },
                 Clone::clone,
@@ -456,7 +522,8 @@ mod tests {
             waiters.push(tokio::spawn(async move {
                 flight
                     .get_or_connect(
-                        |_| true,
+                        |v| Some(Arc::clone(v)),
+                        Arc::clone,
                         |cfg| {
                             if cfg.drifted.load(Ordering::SeqCst) {
                                 Err("core drifted".into())
@@ -500,6 +567,97 @@ mod tests {
             discarded.load(Ordering::SeqCst),
             1,
             "drifted connection must be discarded exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_all_waiters_after_publication_releases_weakly_cached_outcome() {
+        use std::future::Future;
+        use std::sync::Weak;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        struct Resource(Arc<AtomicBool>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let release_open = Arc::new(Notify::new());
+        let flight = Arc::new(SingleFlight::<Arc<Resource>, String, (), Weak<Resource>>::new(()));
+
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        let f1 = Arc::clone(&flight);
+        let d1 = Arc::clone(&dropped);
+        let r1 = Arc::clone(&release_open);
+        let mut fut1 = Box::pin(async move {
+            f1.get_or_connect(
+                Weak::upgrade,
+                Arc::downgrade,
+                |_| Ok(()),
+                move |_| async move {
+                    r1.notified().await;
+                    Ok(Arc::new(Resource(d1)))
+                },
+                Clone::clone,
+                || "aborted".into(),
+                |_| {},
+            )
+            .await
+        });
+        let f2 = Arc::clone(&flight);
+        let mut fut2 = Box::pin(async move {
+            f2.get_or_connect(
+                Weak::upgrade,
+                Arc::downgrade,
+                |_| Ok(()),
+                |_| async { panic!("second waiter must join first attempt") },
+                Clone::clone,
+                || "aborted".into(),
+                |_| {},
+            )
+            .await
+        });
+
+        // Poll both waiters once so both register on the in-flight watch channel.
+        assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Release the connector so it publishes `Stage::Live(Weak)` and drops `tx`.
+        release_open.notify_one();
+        tokio::time::timeout(DEADLINE, async {
+            while flight.with_live(|_| ()).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connector must publish Stage::Live");
+        // Let the connector task finish and drop its watch Sender.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "published resource stays alive while waiters hold watch receivers"
+        );
+
+        // Cancel BOTH waiters before either resumes, keeping `flight` alive!
+        drop(fut1);
+        drop(fut2);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping all waiters after publication must release unclaimed weak-cached resource"
+        );
+        assert!(
+            flight.with_live(Weak::upgrade).flatten().is_none(),
+            "weak live slot must no longer upgrade once unclaimed resource dropped"
         );
     }
 }

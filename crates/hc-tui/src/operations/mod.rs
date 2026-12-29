@@ -455,7 +455,7 @@ fn action_deadline(action: &Action) -> std::time::Duration {
         Action::Create(creation) if creation.register_herdr_app => {
             std::time::Duration::from_secs(20)
         }
-        Action::EditScrollback { .. } => std::time::Duration::from_secs(40),
+        Action::EditScrollback { .. } => std::time::Duration::from_secs(55),
         Action::PutImage { .. } => std::time::Duration::from_secs(120),
         Action::WorktreeAdd { .. } => std::time::Duration::from_secs(130),
         Action::WorktreePrepare { .. } => std::time::Duration::from_secs(30),

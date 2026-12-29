@@ -62,7 +62,8 @@ fn opener(connect: Connect) -> OpenRpc {
         Box::pin(async move {
             flight
                 .get_or_connect(
-                    |client| !client.is_closed(),
+                    |client| (!client.is_closed()).then(|| client.clone()),
+                    Clone::clone,
                     |connect| check_core_pin_drifted(connect.core_pin()),
                     |connect| async move { connect.open().await },
                     Error::clone_for_fanout,

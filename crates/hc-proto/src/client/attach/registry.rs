@@ -5,7 +5,7 @@
 //! connect (and its one `hello`), a dead connection is rebuilt once by
 //! the next open, and the last attach's end closes it all.
 
-use super::conn::Conn;
+use super::conn::{Conn, Ticket};
 use super::error::AttachError;
 use crate::client::error::CallError;
 use crate::client::single_flight::SingleFlight;
@@ -16,9 +16,23 @@ use crate::transport::{Guard, ReadHalf, WriteHalf};
 use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::Attach;
+
+/// One published attach connection paired with a shared temporary claim ticket.
+///
+/// The single-flight slot itself holds only a [`Weak<Conn>`] while this shared
+/// outcome holds an `Arc<Ticket>` inside the `watch` channel for in-flight
+/// waiters. If every waiter cancels after publication and before claiming its
+/// own [`Ticket`], all `watch::Receiver`s drop, this lease drops to zero, and
+/// `Conn::leave()` tears down the unclaimed transport automatically even while
+/// [`AttachConn`] stays alive.
+#[derive(Clone)]
+struct PublishedConn {
+    conn: Arc<Conn>,
+    _lease: Arc<Ticket>,
+}
 
 /// A lazily connected shared attach connection for one endpoint: clone it
 /// freely, every `attach` rides the same framed connection — one
@@ -29,7 +43,7 @@ use super::Attach;
 /// endpoints where the connect itself is expensive, like ssh.
 #[derive(Clone)]
 pub struct AttachConn {
-    flight: Arc<SingleFlight<Arc<Conn>, AttachError, ConnectConfig>>,
+    flight: Arc<SingleFlight<PublishedConn, AttachError, ConnectConfig, Weak<Conn>>>,
 }
 
 struct ConnectConfig {
@@ -77,13 +91,13 @@ impl ConnectConfig {
         }
     }
 
-    async fn open(&self) -> Result<Arc<Conn>, AttachError> {
+    async fn open(&self) -> Result<PublishedConn, AttachError> {
         crate::client::check_core_pin_drifted(self.core_pin())?;
-        match &self.connect {
+        let conn = match &self.connect {
             Connect::Endpoint {
                 endpoint,
                 ssh_program,
-            } => Conn::connect(endpoint, ssh_program.as_deref(), &self.stats).await,
+            } => Conn::connect(endpoint, ssh_program.as_deref(), &self.stats).await?,
             Connect::Injected {
                 connector,
                 core_pin,
@@ -100,9 +114,16 @@ impl ConnectConfig {
                 if let Some(hook) = post_negotiate {
                     hook().await;
                 }
-                Ok(conn)
+                conn
             }
-        }
+        };
+        let lease = conn
+            .try_claim()
+            .ok_or(AttachError::Open(crate::client::Error::Closed))?;
+        Ok(PublishedConn {
+            conn,
+            _lease: Arc::new(lease),
+        })
     }
 }
 
@@ -159,7 +180,12 @@ impl AttachConn {
     /// What the live connection holds right now, for diagnostics.
     pub fn gauges(&self) -> AttachGauges {
         self.flight
-            .with_live(|conn| conn.gauges())
+            .with_live(|weak| {
+                weak.upgrade()
+                    .filter(|conn| !conn.dead())
+                    .map(|conn| conn.gauges())
+            })
+            .flatten()
             .unwrap_or_default()
     }
 
@@ -225,14 +251,20 @@ impl AttachConn {
     /// An already-sent `terminal.attach` request is never replayed.
     pub async fn attach(&self, params: &AttachParams) -> Result<Attach, AttachError> {
         for attempt in 0..2 {
-            let conn = self.conn().await?;
+            let published = self.conn().await?;
             crate::client::check_core_pin_drifted(self.core_pin())?;
-            let Some(ticket) = conn.try_claim() else {
+            let Some(ticket) = published.conn.try_claim() else {
+                let conn = Arc::clone(&published.conn);
+                drop(published);
                 if attempt == 0 {
                     continue;
                 }
                 return Err(conn.diagnose(AttachError::Call(CallError::Closed)).await);
             };
+            let conn = Arc::clone(&published.conn);
+            // Ownership transferred to `ticket`; drop the temporary publication
+            // claim so the connection's claim count reflects only real attaches.
+            drop(published);
             return match conn.attach_with_ticket(ticket, params).await {
                 Err(err) => Err(conn.diagnose(err).await),
                 ok => ok,
@@ -245,7 +277,12 @@ impl AttachConn {
     #[doc(hidden)]
     pub fn channel_map_len(&self) -> usize {
         self.flight
-            .with_live(|conn| conn.channel_map_len())
+            .with_live(|weak| {
+                weak.upgrade()
+                    .filter(|conn| !conn.dead())
+                    .map(|conn| conn.channel_map_len())
+            })
+            .flatten()
             .unwrap_or(0)
     }
 
@@ -253,23 +290,37 @@ impl AttachConn {
     #[doc(hidden)]
     pub fn attach_call_count(&self) -> usize {
         self.flight
-            .with_live(|conn| conn.attach_call_count())
+            .with_live(|weak| {
+                weak.upgrade()
+                    .filter(|conn| !conn.dead())
+                    .map(|conn| conn.attach_call_count())
+            })
+            .flatten()
             .unwrap_or(0)
     }
 
     /// The live shared connection, or one freshly established. Concurrent
     /// callers share a single connect attempt on both success and failure.
-    async fn conn(&self) -> Result<Arc<Conn>, AttachError> {
+    async fn conn(&self) -> Result<PublishedConn, AttachError> {
         self.flight
             .get_or_connect(
-                |conn| !conn.dead(),
+                |weak| {
+                    weak.upgrade().and_then(|conn| {
+                        let lease = conn.try_claim()?;
+                        Some(PublishedConn {
+                            conn,
+                            _lease: Arc::new(lease),
+                        })
+                    })
+                },
+                |published| Arc::downgrade(&published.conn),
                 |cfg| {
                     crate::client::check_core_pin_drifted(cfg.core_pin()).map_err(AttachError::Open)
                 },
                 |cfg| async move { cfg.open().await },
                 AttachError::clone_for_fanout,
                 || AttachError::Open(crate::client::Error::Closed),
-                |conn| conn.died(None, true),
+                |published| published.conn.died(None, true),
             )
             .await
     }

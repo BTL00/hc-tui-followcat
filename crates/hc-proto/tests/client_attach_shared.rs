@@ -873,3 +873,92 @@ async fn concurrent_last_detach_and_new_attach_rebuilds_cleanly_without_spurious
     drop(conn);
     let _ = tokio::time::timeout(DEADLINE, server).await;
 }
+
+#[tokio::test]
+async fn cancelling_all_waiters_after_publication_tears_down_transport_while_registry_lives() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let connects = Arc::new(AtomicU64::new(0));
+    let (tx, mut incoming) = tokio::sync::mpsc::unbounded_channel::<DuplexCore>();
+    let conn = {
+        let connects = Arc::clone(&connects);
+        let tx = tx.clone();
+        AttachConn::with_connector(move || {
+            let connects = Arc::clone(&connects);
+            let tx = tx.clone();
+            async move {
+                connects.fetch_add(1, Ordering::SeqCst);
+                let (core, read, write) = pair(64 * 1024);
+                let _ = tx.send(core);
+                Ok(ConnectParts {
+                    read,
+                    write,
+                    guard: None,
+                })
+            }
+        })
+    };
+
+    let p = params();
+    let waker = Waker::from(Arc::new(NoopWake));
+    let mut cx = Context::from_waker(&waker);
+
+    let mut fut1 = Box::pin(conn.attach(&p));
+    let mut fut2 = Box::pin(conn.attach(&p));
+    assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+
+    // Accept the single-flight connection and complete `hello` so the connector
+    // publishes `Stage::Live` and drops its watch Sender while neither waiter
+    // has resumed to call `try_claim()`.
+    let mut first_core = tokio::time::timeout(DEADLINE, incoming.recv())
+        .await
+        .expect("first connect did not arrive")
+        .expect("channel open");
+    first_core.serve_hello(ALL_METHODS).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+    // Cancel BOTH waiters before either resumes, keeping `conn` registry alive.
+    drop(fut1);
+    drop(fut2);
+
+    // The unclaimed connection's transport must tear down promptly even while
+    // `conn` stays alive.
+    let eof = tokio::time::timeout(DEADLINE, first_core.try_read_frame())
+        .await
+        .expect("transport did not close after all post-publication waiters cancelled");
+    assert!(
+        eof.is_none(),
+        "unclaimed attach connection must close its wire instead of lingering: {eof:?}"
+    );
+
+    // A later caller on the SAME registry cleanly establishes connection #2.
+    let server2 = tokio::spawn(async move {
+        let mut second_core = incoming.recv().await.expect("second connect");
+        second_core.serve_hello(ALL_METHODS).await;
+        let req = second_core.read_request().await;
+        assert_eq!(req["method"], "terminal.attach");
+        second_core
+            .reply(
+                &req["id"],
+                attach_result(1, minimal_terminal(), false, false),
+            )
+            .await;
+    });
+    let attached = tokio::time::timeout(DEADLINE, conn.attach(&p))
+        .await
+        .expect("fresh attach timed out")
+        .expect("fresh attach succeeds");
+    assert_eq!(connects.load(Ordering::SeqCst), 2);
+    drop(attached);
+    let _ = tokio::time::timeout(DEADLINE, server2).await;
+}

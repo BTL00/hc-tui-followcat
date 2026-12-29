@@ -260,3 +260,46 @@ async fn prefix_e_without_attached_vt_shows_notice_without_submitting() {
     let notice = app.notice.as_ref().expect("unavailable notice");
     assert_eq!(notice.title, "Scrollback unavailable");
 }
+
+#[tokio::test]
+async fn terminal_run_shape_error_is_ambiguous_and_preserves_snapshot() {
+    let mut vt = hc_vt::Vt::new(20, 4, 4096);
+    vt.feed(b"hello\r\n");
+    let mut app = app_for_scrollback("t1", "/work/demo", Some(vt));
+    let _ = draw_to(&mut app, 100, 30);
+
+    let (rpc_tx, rpc_rx) = mpsc::channel(4);
+    let (req_tx, mut req_rx) = mpsc::channel(16);
+    let _server = serve(
+        rpc_rx,
+        req_tx,
+        SCROLLBACK_METHODS,
+        Arc::new(|req: &Value| match req["method"].as_str() {
+            Some("machine.exec") => ran(0, false, "/tmp/hc-scrollback.shape1/scrollback.txt\n", ""),
+            // Return an Ok JSON-RPC result with an undecodable shape so client
+            // produces `CallError::Shape` after the remote spawn may have succeeded.
+            Some("terminal.run") => Ok(serde_json::json!({"unexpected": true})),
+            _ => rpc_error(-32601, "unknown_method"),
+        }),
+    );
+    app.set_operations(testcore::shared_rpc_opener(rpc_tx));
+
+    press_prefix_e(&mut app);
+    pump_operation(&mut app).await;
+
+    assert!(app.popup_pending.is_none());
+    assert!(app.popup.is_none());
+    let notice = app.notice.as_ref().expect("error notice");
+    assert!(
+        notice.body.contains("Scrollback editor popup failed"),
+        "{}",
+        notice.body
+    );
+
+    let calls = collect_requests(&mut req_rx);
+    assert_eq!(
+        calls.len(),
+        2,
+        "CallError::Shape is ambiguous and must NOT issue eager cleanup machine.exec: {calls:?}"
+    );
+}

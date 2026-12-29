@@ -4,11 +4,19 @@ All notable changes to hc-tui are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.1.66 — 2026-12-30
 
 ### Added
 
-- hc-tui only: `keys.toggle_split_direction` (unbound by default) turns the split that holds the focused pane between side by side and stacked, keeping the pane order and the split ratio.
+- hc-tui only: `keys.toggle_split_direction` (unbound by default) turns the split that holds the focused pane between side by side and stacked, keeping the pane order and the split ratio (#193).
+
+### Fixed
+
+- Move deferred cleanup of unclaimed `edit_scrollback` temporary snapshots onto a client-owned `Store` expiry scheduler (removing the background subshell that `herdr-core`'s `machine.exec` process-group sweep terminated on exit) and narrow eager pre-spawn refusal classification to explicit pre-spawn JSON-RPC refusal kinds/codes so routed relay errors (`unavailable`, `"lost the line"`, timeouts, and unknown runtime errors) never race an opening editor.
+- Project pre-resize `?2026h` synchronized-output bytes through an isolated 1×1 scratch VT when capturing observer appearance on `Output::Resize` and honor `on_event_applied` in `visible_pane_event`, keeping cursor-shape and palette overrides across `DECSTR` without flashing cleared or half-painted frames onto the visible VT.
+- Restore column-edge mid-token URL stitching (e.g. `.../pu` + `ll/193`, commit hashes, and slug continuations) and truncated file-extension stitching (`foo.c` + `pp:42`, `app.ts` + `x:5`, `ex.js` + `on:7`) while preserving non-stitching guards for standalone URLs followed by prose and adjacent independent file paths.
+- Skip redundant per-target `herdr-app` document fetches during multi-target `Close` when `herdr-app` is absent on that machine (while keeping per-target `terminal.get` incarnation/label revalidation and live `herdr-app` rechecks when present), scale `Close` deadlines with target count up to 60 s, preserve a minimum execution window after brief queue stalls, and auto-respawn crashed operation lanes up to a bounded crash-loop limit.
+- Preserve `AttachConn` single-retry and SSH stderr diagnostics if a newly negotiated connection closes before its publication lease; detach the host audio worker thread handle on bounded-shutdown timeout so `Drop` never blocks a second time; continue installer post-reap `SIGKILL` escalation while surviving process-group children remain alive; record the replacement incarnation on `warm_mismatch` so input typed during cold recovery is not discarded twice; and queue `Esc`-cancelled late popup kills across transient offline windows until the same core reconnects.
 
 ## 0.1.65 — 2026-12-29
 

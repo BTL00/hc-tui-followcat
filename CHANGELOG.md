@@ -12,6 +12,14 @@ All notable changes to hc-tui are documented here. The format follows
 
 - hc-tui only: opt-in `[ui] open_no_parent_workers_as_popup = true` (default `false`, live-reloaded): an agent with no parent (`hc run --no-parent`) and no placement of its own gets no tab. Its row opens it in the popup that workers open in. An interactive shell keeps its tab, and an agent keeps its own when its machine has no other tab.
 
+### Fixed
+
+- Hardened `hc-vt` FFI callback ownership (`Box::into_raw`/`from_raw`), zero-width/zero-height pixel-size guards, atomic `0700` SSH control-socket directory verification, and endpoint-scoped workspace closing so remote close confirmations cannot delete unrelated machines' terminals.
+- Hardened `hc-proto` connection lifecycle and fan-out: fixed `Client` closed-state propagation, bounded/cancellable single-flight `shared_rpc` fan-out so failing or cancelled openers do not deadlock waiters, replaced `CorePin` `RwLock` with lock-free/poison-safe semantics and `Arc<AtomicBool>` drift signalling, and ensured warm attach mismatches tear down cleanly.
+- Isolated observer VT repaint error boundaries, bounded scrollback export reads with hard per-chunk deadlines and guaranteed temporary-file cleanup, and tightened `screen_text` slice bounds.
+- Replaced the single-lane FIFO operations store with an explicit `ActionId`-attributed 3-lane store (layout, transfer, and popup/worktree/machine ops) so slow transfers or worktree commands never block layout/focus operations, typed `is_gone` matching avoids false positives, refused popup/float submissions disarm cleanly, and image-paste uploads revalidate terminal incarnation (`created_ms`).
+- Unified overlay Z-order, input/mouse/paste routing, cursor suppression, and key-repeat identity under `OverlayPlan`; invalidated all cached hit maps on `Resize`; removed per-click `ShellHitMap` cloning; brought live config reload into parity with startup validation (including `[advanced]`, `[worktrees]`, and `keys.remote_image_paste`); moved host audio preview slicing/spawning/reaping onto a non-blocking coalescing background worker; hardened installer/curl teardown and background worker restarts; fixed same-buffer `?1003h`/`?1003l` mouse-capture tracking; and reserved an event slot in `HostOut` so terminal failure notifications are never crowded out by unread `FrameDone` bursts.
+
 ## 0.1.63 — 2026-12-28
 
 ### Added

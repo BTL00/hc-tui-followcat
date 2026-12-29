@@ -217,6 +217,9 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.hit_map.context_menu_rows.is_empty() {
+                    return;
+                }
                 let row = self
                     .hit_map
                     .context_menu_rows

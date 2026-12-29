@@ -406,3 +406,44 @@ async fn a_probe_answer_reaches_the_reason_clean() {
     assert!(!reason.chars().any(char::is_control), "{reason:?}");
     assert!(reason.contains("0.1.12"), "{reason:?}");
 }
+
+#[tokio::test]
+async fn dropping_app_signals_running_installer_pgid_but_not_completed_install() {
+    let dir = scratch("drop-running");
+    let record = Arc::new(Mutex::new(Record::default()));
+    {
+        let mut app = offered(&dir, &record);
+        press(&mut app, Key::Enter);
+        assert_eq!(phase(&app), Some(Phase::Updating));
+        assert_eq!(app.install.as_ref().unwrap().pgid, Some(4242));
+    }
+    assert_eq!(
+        record.lock().unwrap().signals,
+        [(4242, libc::SIGTERM)],
+        "dropping App while installer is running must signal its process group"
+    );
+
+    let dir_done = scratch("drop-exited");
+    let record_done = Arc::new(Mutex::new(Record {
+        probe: Some("hc-tui 0.1.13".into()),
+        ..Record::default()
+    }));
+    {
+        let mut app = offered(&dir_done, &record_done);
+        press(&mut app, Key::Enter);
+        let generation = app.install_generation;
+        app.on_update_event(UpdateEvent::Exited {
+            generation,
+            code: Some(0),
+        });
+        assert_eq!(
+            app.install.as_ref().unwrap().pgid,
+            None,
+            "Exited must clear pgid so a recycled PGID can never be signaled"
+        );
+    }
+    assert!(
+        record_done.lock().unwrap().signals.is_empty(),
+        "dropping App after installer exited must not signal any PGID"
+    );
+}

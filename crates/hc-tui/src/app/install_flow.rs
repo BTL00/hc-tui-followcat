@@ -160,6 +160,21 @@ impl App {
         self.sched.mark_dirty(Instant::now());
     }
 
+    /// Best-effort teardown when `App` drops while the installer pipeline is
+    /// still running: signals `SIGTERM` to its process group without touching
+    /// the Tokio runtime (which may already be shutting down) and never
+    /// signals a completed run whose PGID could have been recycled.
+    pub(super) fn cancel_install_on_drop(&mut self) {
+        let Some(install) = self.install.take() else {
+            return;
+        };
+        if install.step == Step::Running
+            && let Some(pgid) = install.pgid
+        {
+            (self.seams.signal)(pgid, libc::SIGTERM);
+        }
+    }
+
     /// Installer output, the exit status and the version check, for the
     /// live run only.
     pub(super) fn on_install_event(&mut self, event: UpdateEvent) {
@@ -179,6 +194,7 @@ impl App {
                 generation,
                 code: Some(0),
             } if generation == install.generation => {
+                install.pgid = None;
                 install.step = Step::Verifying;
                 let bin = install.plan.bin.clone();
                 let probe = Arc::clone(&self.seams.probe);
@@ -195,6 +211,7 @@ impl App {
                 None
             }
             UpdateEvent::Exited { generation, code } if generation == install.generation => {
+                install.pgid = None;
                 let reason = match code {
                     Some(code) => format!("installer exited with status {code}"),
                     None => "installer was stopped by a signal".to_owned(),

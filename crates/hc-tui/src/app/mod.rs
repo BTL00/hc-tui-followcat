@@ -69,6 +69,7 @@ mod navigator;
 mod notices;
 pub(crate) mod notifications;
 mod notifications_focus;
+mod overlay;
 mod pane;
 mod pane_geometry;
 mod pane_mouse;

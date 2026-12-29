@@ -69,29 +69,20 @@ impl App {
         self.image_paste_remote || self.image_paste_over_ssh || terminal.contains('/')
     }
 
-    /// The reference `clipboard_image_target`: the popup terminal while
-    /// it is open, else the focused pane in Normal mode with no overlay
-    /// and no armed prefix. A peek observes only and has no target.
+    /// The reference `clipboard_image_target`: derived from `OverlayPlan` so a
+    /// modal sitting above a popup (such as Quick Preview or UpdateModal)
+    /// blocks image paste into the hidden popup underneath.
     pub(super) fn clipboard_image_target(&self) -> Option<ImagePasteTarget> {
-        if let Some(popup) = &self.popup {
-            return Some(ImagePasteTarget::Popup(popup.terminal.clone()));
+        match super::overlay::OverlayPlan::from_app(self).topmost {
+            Some(super::overlay::OverlayKind::Popup) => self
+                .popup
+                .as_ref()
+                .map(|popup| ImagePasteTarget::Popup(popup.terminal.clone())),
+            None if self.mode == Mode::Normal && !self.prefix.armed() => {
+                self.focused.clone().map(ImagePasteTarget::Pane)
+            }
+            _ => None,
         }
-        if self.popup_pending.is_some()
-            || self.peek.is_some()
-            || self.dialog.is_some()
-            || self.worktree.is_some()
-            || self.menu.is_some()
-            || self.global_menu.is_some()
-            || self.machines.is_some()
-            || self.navigator.is_some()
-            || self.settings.is_some()
-            || self.help
-            || self.mode != Mode::Normal
-            || self.prefix.armed()
-        {
-            return None;
-        }
-        self.focused.clone().map(ImagePasteTarget::Pane)
     }
 
     /// Does this key press match `keys.remote_image_paste`? An empty

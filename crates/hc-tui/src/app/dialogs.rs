@@ -423,6 +423,9 @@ impl App {
         if mouse.kind != input::MouseEventKind::Down(input::MouseButton::Left) {
             return;
         }
+        if self.dialog_hits.area.is_empty() {
+            return;
+        }
         let pos = ratatui::layout::Position::new(mouse.col, mouse.row);
         if !self.dialog_hits.area.contains(pos) {
             self.dialog = None;

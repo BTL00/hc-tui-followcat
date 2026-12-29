@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.65 — 2026-12-29
+
 ### Fixed
 
 - Revalidate terminal incarnation (`created_ms`) and fresh `herdr-app` workspace membership immediately before every `terminal.kill` in multi-target closes (including the first target), discard queued human input unconditionally on warm-attach incarnation mismatch before cold reopen, and capture image-paste core/incarnation/target-kind at gesture start so terminal restarts during async clipboard reads cannot deliver paths to replacement programs.

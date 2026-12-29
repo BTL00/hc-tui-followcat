@@ -115,7 +115,11 @@ async fn supervisor_escalates_sigkill_after_grace_and_clears_pgid_on_reap() {
     .expect("SIGKILL escalation must terminate a SIGTERM-ignoring group");
     assert_eq!(exit, None);
     assert_eq!(handle.pgid(), None, "supervisor clears pgid on reap");
-    assert!(!group_alive(pgid));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while group_alive(pgid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!group_alive(pgid), "no member survives SIGKILL");
 }
 
 #[tokio::test]

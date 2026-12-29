@@ -574,12 +574,8 @@ mod tests {
     async fn cancelling_all_waiters_after_publication_releases_weakly_cached_outcome() {
         use std::future::Future;
         use std::sync::Weak;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
         struct Resource(Arc<AtomicBool>);
         impl Drop for Resource {
             fn drop(&mut self) {
@@ -591,8 +587,7 @@ mod tests {
         let release_open = Arc::new(Notify::new());
         let flight = Arc::new(SingleFlight::<Arc<Resource>, String, (), Weak<Resource>>::new(()));
 
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         let f1 = Arc::clone(&flight);
         let d1 = Arc::clone(&dropped);

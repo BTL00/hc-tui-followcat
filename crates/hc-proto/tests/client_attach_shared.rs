@@ -877,12 +877,7 @@ async fn concurrent_last_detach_and_new_attach_rebuilds_cleanly_without_spurious
 #[tokio::test]
 async fn cancelling_all_waiters_after_publication_tears_down_transport_while_registry_lives() {
     use std::future::Future;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
+    use std::task::{Context, Poll, Waker};
 
     let connects = Arc::new(AtomicU64::new(0));
     let (tx, mut incoming) = tokio::sync::mpsc::unbounded_channel::<DuplexCore>();
@@ -906,8 +901,7 @@ async fn cancelling_all_waiters_after_publication_tears_down_transport_while_reg
     };
 
     let p = params();
-    let waker = Waker::from(Arc::new(NoopWake));
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
 
     let mut fut1 = Box::pin(conn.attach(&p));
     let mut fut2 = Box::pin(conn.attach(&p));

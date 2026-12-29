@@ -438,3 +438,52 @@ async fn kill_allow_gone_accepts_an_already_removed_terminal() {
     assert!(matches!(out.unwrap(), Outcome::Done));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn edit_scrollback_cleans_up_temp_file_on_definitive_run_refusal() {
+    let (mut store, mut core) = store();
+    let server = tokio::spawn(async move {
+        hello(&mut core, &["machine.exec", "terminal.run"]).await;
+        let write = next(&mut core, "machine.exec").await;
+        let temp_path = "/tmp/hc-scrollback.test123/scrollback.txt";
+        core.reply(
+            &write["id"],
+            json!({
+                "code": 0,
+                "stdout": crate::selection::base64_encode(format!("{temp_path}\n").as_bytes()),
+                "stderr": "",
+                "timed_out": false,
+            }),
+        )
+        .await;
+        let run = next(&mut core, "terminal.run").await;
+        reply_error(&mut core, &run, "permission_denied").await;
+        // Definitive pre-spawn refusal must trigger cleanup of the temp snapshot.
+        let cleanup = next(&mut core, "machine.exec").await;
+        assert_eq!(cleanup["params"]["argv"][4], temp_path);
+        core.reply(
+            &cleanup["id"],
+            json!({"code": 0, "stdout": "", "stderr": "", "timed_out": false}),
+        )
+        .await;
+    });
+    store
+        .submit(request(Action::EditScrollback {
+            content: b"scrollback line\n".to_vec(),
+            line: Some(1),
+            cwd: None,
+            machine: None,
+            env: BTreeMap::new(),
+            size: None,
+            display: None,
+        }))
+        .unwrap();
+    let err = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(err.contains("Scrollback editor popup failed"), "{err}");
+    server.await.unwrap();
+}

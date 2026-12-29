@@ -227,7 +227,12 @@ pub(super) fn apply_ready(live: &mut Live, vt: &mut Option<Vt>, ready: &[u8], no
     };
     if let Some(repaint) = &mut live.repaint {
         match repaint.feed(vt, ready, now) {
-            Ok(repaint::Release::Marker) => live.repaint = None,
+            Ok(repaint::Release::Marker(tail)) => {
+                live.repaint = None;
+                if !tail.is_empty() {
+                    vt.feed(&tail);
+                }
+            }
             Ok(repaint::Release::Fallback) => {
                 live.repaint = None;
                 live.paint_fallback = Some(paint_gate::PAINT_FALLBACK_REASON);
@@ -243,10 +248,11 @@ pub(super) fn apply_ready(live: &mut Live, vt: &mut Option<Vt>, ready: &[u8], no
     }
 }
 
-/// Feeds one DATA chunk: a synchronized frame is held back until it
-/// closes, so the VT is only ever a complete frame; an armed observer
-/// repaint absorbs what it receives and restores appearance at its own
-/// marker. Free of `Pane` so the caller can keep its `Live` borrow.
+/// Feeds one DATA chunk: while an observer replacement repaint is armed,
+/// bytes bypass `SyncOutput` directly into `Repaint` so an interrupted
+/// pre-resize `?2026h` can never stall the repaint, and any same-chunk live
+/// suffix after `?9001h/l` is routed back through `SyncOutput`. Outside an
+/// armed repaint, a synchronized frame is held back until `?2026l` closes.
 pub(super) fn feed(
     sync: &mut SyncOutput,
     live: &mut Live,
@@ -255,6 +261,40 @@ pub(super) fn feed(
     now: Instant,
     max_held: usize,
 ) -> FeedOutcome {
+    if live.repaint.is_some() {
+        let Some(vt_ref) = vt.as_mut() else {
+            return FeedOutcome::Held;
+        };
+        let live_tail = match live
+            .repaint
+            .as_mut()
+            .expect("checked Some above")
+            .feed(vt_ref, bytes, now)
+        {
+            Ok(repaint::Release::Marker(tail)) => {
+                live.repaint = None;
+                tail
+            }
+            Ok(repaint::Release::Fallback) => {
+                live.repaint = None;
+                live.paint_fallback = Some(paint_gate::PAINT_FALLBACK_REASON);
+                Vec::new()
+            }
+            Ok(repaint::Release::Waiting) => return FeedOutcome::Applied,
+            Err(error) => {
+                live.repaint = None;
+                live.vt_broken = Some(format!("appearance restore: {error}"));
+                return FeedOutcome::Applied;
+            }
+        };
+        if !live_tail.is_empty() {
+            let ready = sync.push(&live_tail, now, max_held);
+            if !ready.is_empty() {
+                vt_ref.feed(&ready);
+            }
+        }
+        return FeedOutcome::Applied;
+    }
     let ready = sync.push(bytes, now, max_held);
     if ready.is_empty() {
         return FeedOutcome::Held;

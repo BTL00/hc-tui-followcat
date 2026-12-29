@@ -465,7 +465,7 @@ printf '%s\n' "$file""#;
 /// Opens `$1` in `$VISUAL` / `$EDITOR` (or a terminal fallback) at optional
 /// 1-based line `$2` while keeping the outer shell alive so `trap` always
 /// removes the private temp directory on exit or early popup dismissal.
-const SCROLLBACK_EDITOR_SCRIPT: &str = r#"file="$1"; line="$2"; dir="${file%/*}"
+pub(super) const SCROLLBACK_EDITOR_SCRIPT: &str = r#"file="$1"; line="$2"; dir="${file%/*}"
 cleanup() {
   case "$dir" in
     */hc-scrollback.*) rm -rf "$dir" ;;
@@ -473,13 +473,23 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 ed="${VISUAL:-${EDITOR:-}}"
-if [ -z "$ed" ]; then
+if [ -n "$ed" ]; then
+  if [ -x "$ed" ] && [ ! -d "$ed" ]; then
+    set -- "$ed"
+  else
+    set -f
+    set -- $ed
+    set +f
+  fi
+else
+  set --
+fi
+if [ "$#" -eq 0 ]; then
   for cand in nvim vim vi nano less; do
-    if command -v "$cand" >/dev/null 2>&1; then ed="$cand"; break; fi
+    if command -v "$cand" >/dev/null 2>&1; then set -- "$cand"; break; fi
   done
 fi
-[ -n "$ed" ] || { printf 'No editor found ($VISUAL/$EDITOR/nvim/vim/vi/nano/less)\n'; read -r _; exit 1; }
-set -- $ed
+[ "$#" -gt 0 ] || { printf 'No editor found ($VISUAL/$EDITOR/nvim/vim/vi/nano/less)\n'; read -r _; exit 1; }
 prog="$1"; shift
 base="${prog##*/}"
 if [ -n "$line" ]; then
@@ -500,6 +510,7 @@ case "$dir" in
 esac"#;
 
 const SCROLLBACK_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SCROLLBACK_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const SCROLLBACK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[allow(clippy::too_many_arguments)]
@@ -574,24 +585,119 @@ async fn edit_scrollback_popup(
         ..Default::default()
     };
 
-    match client.terminal_run(params).await {
-        Ok(ran) => Ok(Outcome::Ran(ran.terminal.address, ran.terminal.created_ms)),
-        Err(err) => {
-            let cleanup_params = json!({
-                "argv": ["sh", "-c", SCROLLBACK_CLEANUP_SCRIPT, "sh", path],
-                "on": machine,
-                "timeout": SCROLLBACK_CLEANUP_TIMEOUT.as_secs_f64(),
-            });
-            let _ = client
-                .call_timeout(
-                    "machine.exec",
-                    Some(cleanup_params),
-                    SCROLLBACK_CLEANUP_TIMEOUT,
-                )
-                .await;
+    match tokio::time::timeout(SCROLLBACK_RUN_TIMEOUT, client.terminal_run(params)).await {
+        Ok(Ok(ran)) => Ok(Outcome::Ran(ran.terminal.address, ran.terminal.created_ms)),
+        Ok(Err(err)) => {
+            // Only remove the temporary snapshot when `terminal.run` failed
+            // definitively before spawning an editor popup. On `Timeout` or
+            // `Closed`, the core may have already started the editor whose own
+            // shell `trap` owns cleanup.
+            let definitive_refusal = !matches!(
+                err,
+                hc_proto::client::CallError::Timeout | hc_proto::client::CallError::Closed
+            );
+            if definitive_refusal {
+                cleanup_scrollback_file(client, path, machine).await;
+            }
             Err(format!(
                 "Scrollback editor popup failed: {err}; the request was not replayed"
             ))
         }
+        Err(_) => Err(
+            "Scrollback editor popup timed out; the editor may still open. The request was not replayed."
+                .into(),
+        ),
+    }
+}
+
+async fn cleanup_scrollback_file(client: &Client, path: String, machine: Option<String>) {
+    let cleanup_params = json!({
+        "argv": ["sh", "-c", SCROLLBACK_CLEANUP_SCRIPT, "sh", path],
+        "on": machine,
+        "timeout": SCROLLBACK_CLEANUP_TIMEOUT.as_secs_f64(),
+    });
+    let _ = client
+        .call_timeout(
+            "machine.exec",
+            Some(cleanup_params),
+            SCROLLBACK_CLEANUP_TIMEOUT,
+        )
+        .await;
+}
+
+#[cfg(test)]
+mod scrollback_script_tests {
+    use super::SCROLLBACK_EDITOR_SCRIPT;
+    use std::process::Command;
+
+    #[test]
+    fn scrollback_editor_script_disables_globbing_and_supports_spaced_editor_paths() {
+        let dir = crate::test_support::TestDir::new("hctui-sb-ed");
+        let work = dir.join("work");
+        let sb_dir = dir.join("hc-scrollback.abc123");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        // Matching filename that unquoted `$ed` would expand if `set -f` were missing.
+        std::fs::write(work.join("match.o"), b"glob-trap").unwrap();
+        let sb_file = sb_dir.join("scrollback.txt");
+        std::fs::write(&sb_file, b"hello scrollback\n").unwrap();
+
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                SCROLLBACK_EDITOR_SCRIPT,
+                "sh",
+                sb_file.to_str().unwrap(),
+                "",
+            ])
+            .current_dir(&work)
+            .env("VISUAL", "")
+            .env("EDITOR", "printf [%s] *.o")
+            .output()
+            .expect("run SCROLLBACK_EDITOR_SCRIPT");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout,
+            format!("[*.o][{}]", sb_file.to_str().unwrap()),
+            "glob metacharacters in $EDITOR must not expand"
+        );
+        assert!(
+            !sb_dir.exists(),
+            "trap cleanup must remove the hc-scrollback temp directory on exit"
+        );
+
+        // Executable path containing spaces must run intact.
+        let spaced_dir = dir.join("my editor");
+        let sb_dir2 = dir.join("hc-scrollback.def456");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::create_dir_all(&sb_dir2).unwrap();
+        let sb_file2 = sb_dir2.join("scrollback.txt");
+        std::fs::write(&sb_file2, b"second\n").unwrap();
+        let ed_bin = spaced_dir.join("fake-ed");
+        std::fs::write(&ed_bin, "#!/bin/sh\nprintf 'SPACED:%s' \"$1\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out2 = Command::new("sh")
+            .args([
+                "-c",
+                SCROLLBACK_EDITOR_SCRIPT,
+                "sh",
+                sb_file2.to_str().unwrap(),
+                "",
+            ])
+            .env("VISUAL", ed_bin.to_str().unwrap())
+            .env("EDITOR", "")
+            .output()
+            .expect("run SCROLLBACK_EDITOR_SCRIPT with spaced path");
+        assert!(out2.status.success(), "{out2:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout),
+            format!("SPACED:{}", sb_file2.to_str().unwrap())
+        );
+        assert!(!sb_dir2.exists());
     }
 }

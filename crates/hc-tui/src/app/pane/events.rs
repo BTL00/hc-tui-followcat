@@ -218,6 +218,10 @@ impl Pane {
                     && !live.paint_gate.await_paint()
                     && let Some(vt) = &mut self.vt
                 {
+                    // Explicit stream boundary: any incomplete pre-resize
+                    // `?2026h` frame or partial prefix is superseded by the
+                    // replacement repaint and must never stall or contaminate it.
+                    self.sync_output.clear();
                     if let Some(repaint) = &mut live.repaint {
                         repaint.interrupt(vt, now);
                     } else {

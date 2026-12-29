@@ -54,6 +54,7 @@ impl App {
     fn retire_action_state(&mut self, id: ActionId) {
         self.sizing.on_action_failed(id);
         self.pending_image_targets.remove(&id);
+        self.cancelled_popup_actions.remove(&id);
         self.popup_pending
             .take_if(|pending| pending.action_id == id);
         self.machine_login
@@ -91,6 +92,7 @@ impl App {
         let ids: Vec<ActionId> = self.outstanding_actions.keys().copied().collect();
         self.outstanding_actions.clear();
         self.pending_actions = 0;
+        self.cancelled_popup_actions.clear();
         for id in ids {
             self.retire_action_state(id);
         }
@@ -396,6 +398,7 @@ impl App {
             }
             Err(error) => {
                 self.sizing.on_action_failed(id);
+                self.cancelled_popup_actions.remove(&id);
                 // Clear pending popup/login state ONLY when THIS exact action
                 // failed so an unrelated error on another lane never drops an
                 // in-flight popup or login terminal.

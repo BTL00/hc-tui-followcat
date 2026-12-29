@@ -192,3 +192,68 @@ async fn restarting_operations_workers_routes_seen_waiting_and_branch_to_replace
         "restarted probe workers must send machine.exec over replacement opener: {methods:?}"
     );
 }
+
+#[tokio::test]
+async fn direct_keyboard_lock_is_blocked_by_update_modal_peek_and_popup_pending() {
+    let mut app = app_with_spaces(&[("t1", "work"), ("t2", "work")]);
+    app.focused = Some("t1".into());
+    app.refresh_projection();
+    // Configure a direct `ctrl+g` toggle_lock binding.
+    let cfg: crate::config::Config = toml::from_str("[keys]\ntoggle_lock = 'ctrl+g'\n").unwrap();
+    app.live = cfg.live_keybinds_with_diagnostics().unwrap().0;
+
+    let send_ctrl_g = |app: &mut App| {
+        app.on_input(
+            UiEvent::Key(term_key(Key::Char('g'), Mods::CTRL, Action::Press)),
+            120,
+        );
+    };
+
+    // 1. UpdateModal open -> direct lock binding must NOT lock keyboard.
+    app.update_latest = Some("9.9.9".into());
+    app.open_update();
+    assert!(app.update_modal.is_some());
+    send_ctrl_g(&mut app);
+    assert!(
+        !app.keyboard_locked,
+        "UpdateModal must block direct toggle_lock"
+    );
+    app.update_modal = None;
+
+    // 2. Peek overlay open -> direct lock binding must NOT lock keyboard.
+    app.peek = Some(crate::app::popup::PeekState {
+        pane: app.new_pane(),
+        terminal: "t2".into(),
+        created_ms: 1,
+        owner_tab: None,
+        seen: true,
+    });
+    send_ctrl_g(&mut app);
+    assert!(!app.keyboard_locked, "Peek must block direct toggle_lock");
+    app.peek = None;
+
+    // 3. PopupPending active -> direct lock binding must NOT lock keyboard.
+    app.popup_pending = Some(crate::app::popup::PopupPending {
+        action_id: crate::operations::ActionId(1),
+        width: None,
+        height: None,
+        persistent: false,
+        owner: String::new(),
+        command: String::new(),
+    });
+    send_ctrl_g(&mut app);
+    assert!(
+        !app.keyboard_locked,
+        "PopupPending must block direct toggle_lock"
+    );
+    app.popup_pending = None;
+
+    // 4. With no modal overlay open, direct `ctrl+g` locks and unlocks cleanly.
+    send_ctrl_g(&mut app);
+    assert!(
+        app.keyboard_locked,
+        "direct toggle_lock must work when no overlay is open"
+    );
+    send_ctrl_g(&mut app);
+    assert!(!app.keyboard_locked);
+}

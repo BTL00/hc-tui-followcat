@@ -241,7 +241,15 @@ impl App {
         // before Mode::Resize so a modal opened over Resize mode always gets
         // its own keys.
         match overlay {
-            Some(super::overlay::OverlayKind::PopupPending) => return None,
+            Some(super::overlay::OverlayKind::PopupPending) => {
+                if press.input.key == hc_vt::Key::Escape
+                    && press.input.mods.is_empty()
+                    && press.input.action == hc_vt::Action::Press
+                {
+                    self.cancel_pending_popup();
+                }
+                return None;
+            }
             Some(super::overlay::OverlayKind::Peek) => {
                 let _ = self.peek_key(&press);
                 return None;

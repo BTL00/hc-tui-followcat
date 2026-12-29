@@ -258,6 +258,20 @@ impl App {
         }
     }
 
+    /// Cancels an in-flight `popup_pending` request (`Esc` while waiting) so
+    /// the UI never stays locked out behind a slow remote spawn. If the remote
+    /// `terminal.run` still succeeds later, [`on_popup_spawned`] kills the
+    /// orphaned popup terminal instead of attaching it.
+    pub(super) fn cancel_pending_popup(&mut self) {
+        let Some(pending) = self.popup_pending.take() else {
+            return;
+        };
+        self.cancelled_popup_actions.insert(pending.action_id);
+        self.machine_login
+            .take_if(|login| !login.started() && login.action_id == Some(pending.action_id));
+        self.sched.mark_dirty(Instant::now());
+    }
+
     /// `Outcome::Ran`: the popup terminal exists — attach it active, or
     /// park a persistent float hidden when its owner tab lost focus
     /// while the run was in flight.
@@ -267,6 +281,14 @@ impl App {
         terminal: String,
         created_ms: u64,
     ) {
+        if self.cancelled_popup_actions.remove(&id) {
+            self.submit_action(Action::Kill {
+                terminal,
+                created_ms,
+                allow_gone: true,
+            });
+            return;
+        }
         let Some(pending) = self.popup_pending.take_if(|p| p.action_id == id) else {
             return;
         };

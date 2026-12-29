@@ -255,12 +255,14 @@ pub enum Action {
 pub struct ActionId(pub u64);
 
 /// Execution lane inside [`Store`]: interactive layout/control actions never
-/// stall behind slow git worktree operations or multi-megabyte transfers.
+/// stall behind slow git worktree operations, multi-megabyte transfers, or
+/// scrollback editor launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Interactive,
     Worktree,
     Transfer,
+    Editor,
 }
 
 impl Action {
@@ -270,7 +272,8 @@ impl Action {
             | Action::WorktreeAdd { .. }
             | Action::WorktreeRecheck { .. }
             | Action::WorktreeRemove { .. } => Lane::Worktree,
-            Action::PutImage { .. } | Action::EditScrollback { .. } => Lane::Transfer,
+            Action::PutImage { .. } => Lane::Transfer,
+            Action::EditScrollback { .. } => Lane::Editor,
             _ => Lane::Interactive,
         }
     }
@@ -435,14 +438,22 @@ pub enum StoreEvent {
     LaneStopped { lane: Lane },
 }
 
+struct QueuedRequest {
+    request: Request,
+    /// End-to-end deadline measured from submission so queued requests never
+    /// reset their timeout after waiting behind earlier work in the same lane.
+    deadline: std::time::Instant,
+}
+
 pub struct Store {
-    interactive: mpsc::Sender<Request>,
-    worktree: mpsc::Sender<Request>,
-    transfer: mpsc::Sender<Request>,
+    interactive: mpsc::Sender<QueuedRequest>,
+    worktree: mpsc::Sender<QueuedRequest>,
+    transfer: mpsc::Sender<QueuedRequest>,
+    editor: mpsc::Sender<QueuedRequest>,
     pub results: mpsc::Receiver<Completion>,
     lane_stopped: mpsc::Receiver<Lane>,
     lane_stopped_open: bool,
-    tasks: [JoinHandle<()>; 3],
+    tasks: [JoinHandle<()>; 4],
 }
 
 /// The per-action deadline: `PutImage` pushes up to ~11 MB of base64
@@ -482,7 +493,7 @@ impl Drop for LaneGuard {
 fn spawn_lane(
     lane: Lane,
     open: OpenRpc,
-    mut receive: mpsc::Receiver<Request>,
+    mut receive: mpsc::Receiver<QueuedRequest>,
     result_tx: mpsc::Sender<Completion>,
     lane_stopped_tx: mpsc::Sender<Lane>,
 ) -> JoinHandle<()> {
@@ -494,17 +505,23 @@ fn spawn_lane(
     tokio::spawn(async move {
         let mut guard = guard;
         let mut client = None;
-        while let Some(request) = receive.recv().await {
-            let id = request.id;
-            let core = request.core.clone();
-            let work = tokio::time::timeout(
-                action_deadline(&request.action),
-                rpc::run(&open, &mut client, request),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
-            });
+        while let Some(queued) = receive.recv().await {
+            let id = queued.request.id;
+            let core = queued.request.core.clone();
+            let remaining = queued
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let work =
+                if remaining.is_zero() {
+                    Err("Action timed out while queued; it was not executed.".into())
+                } else {
+                    tokio::time::timeout(remaining, rpc::run(&open, &mut client, queued.request))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err("Action timed out; its outcome may be unknown. It was not replayed."
+                            .into())
+                        })
+                };
             if work.is_err() {
                 client = None;
             }
@@ -526,14 +543,15 @@ fn spawn_lane(
 
 impl Store {
     pub fn new(open: OpenRpc) -> Self {
-        // Production passes `hc_proto::client::shared_rpc`, so all three lanes
+        // Production passes `hc_proto::client::shared_rpc`, so all four lanes
         // share one framed connection; single-wire unit tests pass a direct
         // opener so dropping `client` on failure closes the wire cleanly.
-        let (interactive_tx, interactive_rx) = mpsc::channel::<Request>(16);
-        let (worktree_tx, worktree_rx) = mpsc::channel::<Request>(8);
-        let (transfer_tx, transfer_rx) = mpsc::channel::<Request>(8);
+        let (interactive_tx, interactive_rx) = mpsc::channel::<QueuedRequest>(16);
+        let (worktree_tx, worktree_rx) = mpsc::channel::<QueuedRequest>(8);
+        let (transfer_tx, transfer_rx) = mpsc::channel::<QueuedRequest>(8);
+        let (editor_tx, editor_rx) = mpsc::channel::<QueuedRequest>(4);
         let (result_tx, results) = mpsc::channel(32);
-        let (lane_stopped_tx, lane_stopped) = mpsc::channel(4);
+        let (lane_stopped_tx, lane_stopped) = mpsc::channel(8);
         let tasks = [
             spawn_lane(
                 Lane::Interactive,
@@ -551,16 +569,18 @@ impl Store {
             ),
             spawn_lane(
                 Lane::Transfer,
-                open,
+                open.clone(),
                 transfer_rx,
-                result_tx,
-                lane_stopped_tx,
+                result_tx.clone(),
+                lane_stopped_tx.clone(),
             ),
+            spawn_lane(Lane::Editor, open, editor_rx, result_tx, lane_stopped_tx),
         ];
         Self {
             interactive: interactive_tx,
             worktree: worktree_tx,
             transfer: transfer_tx,
+            editor: editor_tx,
             results,
             lane_stopped,
             lane_stopped_open: true,
@@ -573,13 +593,17 @@ impl Store {
             Lane::Interactive => &self.interactive,
             Lane::Worktree => &self.worktree,
             Lane::Transfer => &self.transfer,
+            Lane::Editor => &self.editor,
         };
-        sender.try_send(request).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => {
-                "Actions are busy; try again after the pending action finishes".into()
-            }
-            mpsc::error::TrySendError::Closed(_) => "The action worker stopped".into(),
-        })
+        let deadline = std::time::Instant::now() + action_deadline(&request.action);
+        sender
+            .try_send(QueuedRequest { request, deadline })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    "Actions are busy; try again after the pending action finishes".into()
+                }
+                mpsc::error::TrySendError::Closed(_) => "The action worker stopped".into(),
+            })
     }
 
     /// Receive either a completed operation or a per-lane unexpected exit.
@@ -618,6 +642,7 @@ impl Store {
             Lane::Interactive => 0,
             Lane::Worktree => 1,
             Lane::Transfer => 2,
+            Lane::Editor => 3,
         };
         self.tasks[index].abort();
     }

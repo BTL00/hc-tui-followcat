@@ -201,6 +201,7 @@ impl App {
             settings_hits: crate::chrome::settings_render::SettingsRender::default(),
             popup: None,
             popup_pending: None,
+            cancelled_popup_actions: Default::default(),
             command_overlays: Vec::new(),
             peek: None,
             sched: sched::Scheduler::default(),

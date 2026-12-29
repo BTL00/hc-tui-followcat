@@ -328,6 +328,10 @@ pub struct App {
     popup: Option<popup::PopupState>,
     /// Geometry for a `terminal.run` still in flight for a popup.
     popup_pending: Option<popup::PopupPending>,
+    /// Popup `ActionId`s explicitly cancelled by `Esc` while pending so a late
+    /// `Outcome::Ran` kills the orphaned remote popup terminal instead of
+    /// attaching or leaking it.
+    cancelled_popup_actions: std::collections::BTreeSet<crate::operations::ActionId>,
     /// Pressed keys intercepted on behalf of a persistent float — their
     /// releases must not reach the program either.
     popup_key_suppress: std::collections::HashSet<hc_vt::Key>,

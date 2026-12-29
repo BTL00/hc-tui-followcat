@@ -6,6 +6,8 @@ All notable changes to hc-tui are documented here. The format follows
 
 ## Unreleased
 
+## 0.1.64 — 2026-12-29
+
 ### Added
 
 - hc-tui only: opt in to agent status icons in desktop tab titles with `[ui] tab_status_indicators = true`.

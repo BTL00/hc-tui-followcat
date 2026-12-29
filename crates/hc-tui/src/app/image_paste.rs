@@ -25,13 +25,23 @@ impl ImagePasteTarget {
     }
 }
 
+/// Target identity captured when an image-paste gesture begins so a terminal
+/// restart or core switch during the async clipboard read cannot redirect the
+/// upload onto a replacement incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CapturedImageTarget {
+    pub(super) target: ImagePasteTarget,
+    pub(super) core_id: Option<String>,
+    pub(super) created_ms: Option<u64>,
+}
+
 /// One image read in flight: the target it resolved, the gesture that
 /// started it and the terminal input held behind it, in order. `held[0]`
 /// is always that trigger — a miss replays it first so the program sees
 /// the original input order.
 pub(super) struct ImageRead {
     pub(super) seq: u64,
-    pub(super) target: ImagePasteTarget,
+    pub(super) captured: CapturedImageTarget,
     /// The hold bound: past it the read resolves as a miss and a late
     /// worker result lands dead.
     pub(super) deadline: Instant,
@@ -174,6 +184,29 @@ impl App {
         }
     }
 
+    fn capture_image_target(&self, target: ImagePasteTarget) -> CapturedImageTarget {
+        let created_ms = self.live_image_target_created_ms(&target);
+        CapturedImageTarget {
+            target,
+            core_id: self.view.core.as_ref().map(|c| c.id.clone()),
+            created_ms,
+        }
+    }
+
+    fn live_image_target_created_ms(&self, target: &ImagePasteTarget) -> Option<u64> {
+        match target {
+            ImagePasteTarget::Pane(terminal) => {
+                self.view.inventory.get(terminal).map(|t| t.created_ms)
+            }
+            ImagePasteTarget::Popup(terminal) => self
+                .popup
+                .as_ref()
+                .filter(|popup| popup.terminal == *terminal)
+                .map(|popup| popup.created_ms)
+                .or_else(|| self.view.inventory.get(terminal).map(|t| t.created_ms)),
+        }
+    }
+
     /// Reads run on a blocking worker, never on the loop: the gesture
     /// that started the read heads `held`, terminal input queues behind
     /// it in order, and the done channel returns the result by `seq`.
@@ -188,6 +221,7 @@ impl App {
             read.held.push_back(trigger);
             return true;
         }
+        let captured = self.capture_image_target(target);
         self.image_read_seq = self.image_read_seq.wrapping_add(1);
         let seq = self.image_read_seq;
         let done = self.image_read_done_tx.clone();
@@ -197,7 +231,7 @@ impl App {
         }));
         self.image_read = Some(ImageRead {
             seq,
-            target,
+            captured,
             deadline: Instant::now() + self.image_read_hold,
             held: std::collections::VecDeque::from([trigger]),
         });
@@ -264,7 +298,7 @@ impl App {
             return;
         };
         let consumed = match result {
-            Some(result) => self.dispatch_image_read(read.target, result),
+            Some(result) => self.dispatch_image_read(read.captured, result),
             None => {
                 self.show_notice(
                     "No image to paste",
@@ -308,12 +342,12 @@ impl App {
     /// is none — a paste that cannot work never fails silently.
     fn dispatch_image_read(
         &mut self,
-        target: ImagePasteTarget,
+        captured: CapturedImageTarget,
         read: crate::clipboard::ClipboardRead,
     ) -> bool {
         match read {
             crate::clipboard::ClipboardRead::Image(image) => {
-                self.submit_image_upload(target, image);
+                self.submit_image_upload(captured, image);
                 true
             }
             crate::clipboard::ClipboardRead::TooLarge => {
@@ -349,21 +383,33 @@ impl App {
     /// drop.
     fn submit_image_upload(
         &mut self,
-        target: ImagePasteTarget,
+        captured: CapturedImageTarget,
         image: crate::clipboard::ClipboardImage,
     ) {
         if image.bytes.len() > crate::clipboard::MAX_CLIPBOARD_IMAGE_BYTES {
             self.image_too_large_notice();
             return;
         }
-        let terminal = target.terminal().to_owned();
-        let Some(created_ms) = self.view.inventory.get(&terminal).map(|t| t.created_ms) else {
+        let current_core = self.view.core.as_ref().map(|c| c.id.as_str());
+        if current_core != captured.core_id.as_deref() {
+            self.show_notice(
+                "Image paste unavailable",
+                "The connected core changed while reading the image",
+            );
+            return;
+        }
+        let live_created_ms = self.live_image_target_created_ms(&captured.target);
+        let Some(created_ms) = captured
+            .created_ms
+            .filter(|&expected| live_created_ms == Some(expected))
+        else {
             self.show_notice(
                 "Image paste unavailable",
                 "The terminal is no longer running",
             );
             return;
         };
+        let terminal = captured.target.terminal().to_owned();
         let name = format!(
             "clipboard-{}.{}",
             std::time::SystemTime::now()
@@ -383,24 +429,33 @@ impl App {
                 .features
                 .iter()
                 .any(|feature| feature == hc_proto::hello::feature::PUT_CHUNKS);
-        self.submit_action(crate::operations::Action::PutImage {
+        if let Some(id) = self.try_submit_action(crate::operations::Action::PutImage {
             terminal,
             created_ms,
             name,
             bytes: image.bytes,
             pieces,
-        });
+        }) {
+            self.pending_image_targets.insert(id, captured.target);
+        }
     }
 
     /// The `terminal.put` result: paste the written path through the
     /// normal pane paste — bracketed only when the program asked —
-    /// unless the target moved or its terminal incarnation (`created_ms`)
+    /// unless the target kind, address, or terminal incarnation (`created_ms`)
     /// changed while the upload ran, in which case the path surfaces as a
     /// notice instead of typing into the wrong pane or replacement process.
-    pub(super) fn on_image_put(&mut self, terminal: &str, created_ms: u64, path: &str) {
-        match self.clipboard_image_target() {
-            Some(ImagePasteTarget::Pane(current))
-                if current == terminal
+    pub(super) fn on_image_put(
+        &mut self,
+        expected_target: Option<ImagePasteTarget>,
+        terminal: &str,
+        created_ms: u64,
+        path: &str,
+    ) {
+        match (expected_target, self.clipboard_image_target()) {
+            (Some(ImagePasteTarget::Pane(expected)), Some(ImagePasteTarget::Pane(current)))
+                if expected == terminal
+                    && current == terminal
                     && self
                         .view
                         .inventory
@@ -410,7 +465,9 @@ impl App {
                 self.reset_displayed_scroll();
                 self.pane.paste(path.as_bytes());
             }
-            Some(ImagePasteTarget::Popup(current)) if current == terminal => {
+            (Some(ImagePasteTarget::Popup(expected)), Some(ImagePasteTarget::Popup(current)))
+                if expected == terminal && current == terminal =>
+            {
                 if let Some(popup) = self.popup.as_mut().filter(|popup| {
                     popup.created_ms == created_ms
                         && self

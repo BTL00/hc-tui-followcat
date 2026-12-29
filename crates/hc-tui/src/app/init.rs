@@ -269,6 +269,7 @@ impl App {
             image_read_hold: std::time::Duration::from_secs(3),
             image_read_replay: false,
             deferred_replay: std::collections::VecDeque::new(),
+            pending_image_targets: Default::default(),
             hit_map: ShellHitMap::default(),
             frame_hyperlinks: crate::hyperlinks::ScreenHyperlinks::default(),
             emitted_hyperlinks: crate::hyperlinks::ScreenHyperlinks::default(),

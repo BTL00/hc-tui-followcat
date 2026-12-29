@@ -333,63 +333,34 @@ pub(super) async fn run(
             // partially destroy a workspace and fail mid-close.
             let mut foreign_docs: BTreeMap<Option<String>, serde_json::Value> = BTreeMap::new();
             for (terminal, created_ms) in &terminals {
-                let current = client
-                    .terminal_get(TerminalParams {
-                        terminal: terminal.clone(),
-                        caller: None,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if current.created_ms != *created_ms {
-                    return Err("Close target was replaced; reopen the confirmation".into());
-                }
-                let expected = memberships
-                    .get(terminal)
-                    .ok_or("Missing close membership")?;
-                let machine = terminal.split_once('/').map(|(m, _)| m);
-                let machine_key = machine.map(str::to_owned);
-                let foreign_value = match foreign_docs.get(&machine_key) {
-                    Some(value) => value,
-                    None => {
-                        let foreign = client
-                            .doc_get(DocGetParams {
-                                name: "herdr-app".into(),
-                                on: machine_key.clone(),
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        foreign_docs.entry(machine_key).or_insert(foreign.value)
-                    }
-                };
-                let spaces = crate::structure::read(&[&current], foreign_value, machine);
-                if !spaces.iter().any(|space| {
-                    space.id == expected.0
-                        && space.tabs.iter().any(|tab| {
-                            tab.id == expected.1 && tab.root.terminals().contains(terminal)
-                        })
-                }) {
-                    return Err("Close target moved; reopen the confirmation".into());
-                }
+                verify_close_target(
+                    client,
+                    terminal,
+                    *created_ms,
+                    memberships.get(terminal),
+                    Some(&mut foreign_docs),
+                )
+                .await?;
             }
 
+            let multi_target = terminals.len() > 1;
             let mut last = None;
             let mut closed = Vec::with_capacity(terminals.len());
             // A confirmed group close can still partially succeed if the core
-            // disconnects or a later terminal is replaced mid-loop. Persist
-            // each successful close before proceeding, and re-verify
-            // incarnation immediately before each subsequent kill.
-            for (index, (terminal, created_ms)) in terminals.into_iter().enumerate() {
-                if index > 0 {
-                    let current = client
-                        .terminal_get(TerminalParams {
-                            terminal: terminal.clone(),
-                            caller: None,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if current.created_ms != created_ms {
-                        return Err("Close target was replaced; reopen the confirmation".into());
-                    }
+            // disconnects or a target is replaced/moved during preflight or
+            // mid-loop. For multi-target closes, re-verify incarnation and
+            // live membership immediately before EVERY kill — including index 0
+            // because later preflight RPCs ran after index 0's initial check.
+            for (terminal, created_ms) in terminals {
+                if multi_target {
+                    verify_close_target(
+                        client,
+                        &terminal,
+                        created_ms,
+                        memberships.get(&terminal),
+                        None,
+                    )
+                    .await?;
                 }
                 match client
                     .terminal_kill(TerminalParams {
@@ -517,4 +488,63 @@ fn validate_creation(creation: &Creation, document: &Document) -> Result<(), Str
         _ => return Err("Invalid creation placement".into()),
     }
     edit.apply(&mut probe)
+}
+
+async fn verify_close_target(
+    client: &Client,
+    terminal: &str,
+    created_ms: u64,
+    expected: Option<&(String, String)>,
+    cached_foreign_docs: Option<&mut BTreeMap<Option<String>, serde_json::Value>>,
+) -> Result<(), String> {
+    let current = client
+        .terminal_get(TerminalParams {
+            terminal: terminal.to_owned(),
+            caller: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if current.created_ms != created_ms {
+        return Err("Close target was replaced; reopen the confirmation".into());
+    }
+    let expected = expected.ok_or("Missing close membership")?;
+    let machine = terminal.split_once('/').map(|(m, _)| m);
+    let machine_key = machine.map(str::to_owned);
+    let fetched;
+    let foreign_value = match cached_foreign_docs {
+        Some(cache) => match cache.get(&machine_key) {
+            Some(value) => value,
+            None => {
+                let foreign = client
+                    .doc_get(DocGetParams {
+                        name: "herdr-app".into(),
+                        on: machine_key.clone(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                cache.entry(machine_key).or_insert(foreign.value)
+            }
+        },
+        None => {
+            let foreign = client
+                .doc_get(DocGetParams {
+                    name: "herdr-app".into(),
+                    on: machine_key,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            fetched = foreign.value;
+            &fetched
+        }
+    };
+    let spaces = crate::structure::read(&[&current], foreign_value, machine);
+    if !spaces.iter().any(|space| {
+        space.id == expected.0
+            && space.tabs.iter().any(|tab| {
+                tab.id == expected.1 && tab.root.terminals().iter().any(|t| t == terminal)
+            })
+    }) {
+        return Err("Close target moved; reopen the confirmation".into());
+    }
+    Ok(())
 }

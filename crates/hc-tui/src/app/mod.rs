@@ -450,6 +450,10 @@ pub struct App {
     /// Overflow of replayed input (e.g. a long paste held behind an image
     /// read) drained through the main loop's fairness/backpressure path.
     deferred_replay: std::collections::VecDeque<UiEvent>,
+    /// Expected target kind/address for in-flight `PutImage` actions so
+    /// completion never pastes across pane/popup target kinds.
+    pending_image_targets:
+        std::collections::BTreeMap<crate::operations::ActionId, image_paste::ImagePasteTarget>,
     /// Last frame's clickable rects.
     pub(crate) hit_map: ShellHitMap,
     /// OSC 8 hyperlinks composed during the latest `draw`, handed to the

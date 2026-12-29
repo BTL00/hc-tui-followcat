@@ -97,6 +97,7 @@ impl App {
         if self.sync_core_drift() {
             if let Some(completion) = completion {
                 self.in_flight_non_layout.remove(&completion.id);
+                self.pending_image_targets.remove(&completion.id);
             }
             return;
         }
@@ -104,6 +105,7 @@ impl App {
             self.operations = None;
             self.pending_actions = 0;
             self.in_flight_non_layout.clear();
+            self.pending_image_targets.clear();
             self.popup_pending = None;
             self.machine_login.take_if(|login| !login.started());
             self.sizing.on_worker_stopped();
@@ -114,6 +116,7 @@ impl App {
             return;
         };
         self.in_flight_non_layout.remove(&id);
+        let pending_image_target = self.pending_image_targets.remove(&id);
         // The remove wait needs the close to succeed as well as the
         // terminals to leave the inventory.
         if result.is_ok() {
@@ -130,7 +133,7 @@ impl App {
                 terminal,
                 created_ms,
                 path,
-            }) => self.on_image_put(&terminal, created_ms, &path),
+            }) => self.on_image_put(pending_image_target, &terminal, created_ms, &path),
             Ok(Outcome::Done) => {}
             Ok(Outcome::MachineConnected { core })
                 if self.view.core.as_ref().is_some_and(|c| c.id == core) =>

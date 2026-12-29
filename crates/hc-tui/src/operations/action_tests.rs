@@ -224,13 +224,16 @@ async fn workspace_close_kills_each_member_and_persists_after_every_kill() {
                     .await;
             }
         }
-        for (i, (terminal, created_ms)) in [("t1", 1u64), ("t2", 2u64)].into_iter().enumerate() {
+        for (terminal, created_ms) in [("t1", 1u64), ("t2", 2u64)] {
             let record = record_for(terminal, created_ms);
-            if i > 0 {
-                let get = next(&mut core, "terminal.get").await;
-                assert_eq!(get["params"]["terminal"], terminal);
-                core.reply(&get["id"], record.clone()).await;
-            }
+            let get = next(&mut core, "terminal.get").await;
+            assert_eq!(get["params"]["terminal"], terminal);
+            core.reply(&get["id"], record.clone()).await;
+            let foreign = core.read_request().await;
+            assert_eq!(foreign["method"], "doc.get");
+            assert_eq!(foreign["params"]["name"], "herdr-app");
+            core.reply(&foreign["id"], json!({"value":null,"version":0}))
+                .await;
             let kill = next(&mut core, "terminal.kill").await;
             assert_eq!(kill["params"]["terminal"], terminal);
             core.reply(&kill["id"], record).await;
@@ -324,6 +327,136 @@ async fn close_prevalidates_all_targets_before_killing_the_first() {
         .err()
         .unwrap();
     assert!(err.contains("replaced"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn group_close_revalidates_first_target_after_multi_target_preflight() {
+    let (mut store, mut core) = store();
+    let membership = || ("space:4:work".into(), "space:4:work/tab:3:tab".into());
+    let server = tokio::spawn(async move {
+        hello(
+            &mut core,
+            &["doc.get", "doc.set", "terminal.get", "terminal.kill"],
+        )
+        .await;
+        let read = next(&mut core, "doc.get").await;
+        core.reply(&read["id"], json!({"value":null,"version":0}))
+            .await;
+
+        let record_for = |terminal: &str, created_ms: u64| {
+            let mut record = testcore::minimal_terminal();
+            record["address"] = json!(terminal);
+            record["created_ms"] = json!(created_ms);
+            record["labels"] = json!({"herdr.space":"work","herdr.tab":"tab"});
+            record
+        };
+
+        // Preflight validates t1 (valid) and t2 (valid).
+        let get1 = next(&mut core, "terminal.get").await;
+        assert_eq!(get1["params"]["terminal"], "t1");
+        core.reply(&get1["id"], record_for("t1", 1)).await;
+        let foreign = core.read_request().await;
+        assert_eq!(foreign["params"]["name"], "herdr-app");
+        core.reply(&foreign["id"], json!({"value":null,"version":0}))
+            .await;
+
+        let get2 = next(&mut core, "terminal.get").await;
+        assert_eq!(get2["params"]["terminal"], "t2");
+        core.reply(&get2["id"], record_for("t2", 2)).await;
+
+        // While preflight ran for t2, t1 exited and a replacement started at t1.
+        // Revalidation of index 0 MUST catch this before issuing terminal.kill.
+        let recheck1 = next(&mut core, "terminal.get").await;
+        assert_eq!(recheck1["params"]["terminal"], "t1");
+        core.reply(&recheck1["id"], record_for("t1", 99)).await;
+
+        assert!(
+            core.try_read_frame().await.is_none(),
+            "replacement at index 0 must never be killed"
+        );
+    });
+    store
+        .submit(request(Action::Close {
+            terminals: vec![("t1".into(), 1), ("t2".into(), 2)],
+            memberships: BTreeMap::from([("t1".into(), membership()), ("t2".into(), membership())]),
+            fallback: BTreeMap::new(),
+            next: None,
+        }))
+        .unwrap();
+    let err = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .err()
+        .unwrap();
+    assert!(err.contains("replaced"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn group_close_revalidates_membership_before_killing_each_target() {
+    let (mut store, mut core) = store();
+    let membership = || ("space:4:work".into(), "space:4:work/tab:3:tab".into());
+    let server = tokio::spawn(async move {
+        hello(
+            &mut core,
+            &["doc.get", "doc.set", "terminal.get", "terminal.kill"],
+        )
+        .await;
+        let read = next(&mut core, "doc.get").await;
+        core.reply(&read["id"], json!({"value":null,"version":0}))
+            .await;
+
+        let record_for = |terminal: &str, created_ms: u64, space: &str| {
+            let mut record = testcore::minimal_terminal();
+            record["address"] = json!(terminal);
+            record["created_ms"] = json!(created_ms);
+            record["labels"] = json!({"herdr.space":space,"herdr.tab":"tab"});
+            record
+        };
+
+        // Preflight passes for both targets in `work`.
+        let get1 = next(&mut core, "terminal.get").await;
+        core.reply(&get1["id"], record_for("t1", 1, "work")).await;
+        let foreign = core.read_request().await;
+        assert_eq!(foreign["params"]["name"], "herdr-app");
+        core.reply(&foreign["id"], json!({"value":null,"version":0}))
+            .await;
+        let get2 = next(&mut core, "terminal.get").await;
+        core.reply(&get2["id"], record_for("t2", 2, "work")).await;
+
+        // Immediately before killing t1, its membership moved to `other`.
+        let recheck1 = next(&mut core, "terminal.get").await;
+        core.reply(&recheck1["id"], record_for("t1", 1, "other"))
+            .await;
+        let foreign2 = core.read_request().await;
+        assert_eq!(foreign2["params"]["name"], "herdr-app");
+        core.reply(&foreign2["id"], json!({"value":null,"version":0}))
+            .await;
+
+        assert!(
+            core.try_read_frame().await.is_none(),
+            "moved target must never be killed"
+        );
+    });
+    store
+        .submit(request(Action::Close {
+            terminals: vec![("t1".into(), 1), ("t2".into(), 2)],
+            memberships: BTreeMap::from([("t1".into(), membership()), ("t2".into(), membership())]),
+            fallback: BTreeMap::new(),
+            next: None,
+        }))
+        .unwrap();
+    let err = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .err()
+        .unwrap();
+    assert!(err.contains("moved"), "{err}");
     server.await.unwrap();
 }
 

@@ -128,7 +128,11 @@ async fn an_outcome_of_another_step_is_dropped() {
     }));
     assert!(app.worktree_pending.is_some(), "the step still waits");
     assert!(overlay(&app).removing);
-    assert_eq!(app.pending_actions, 0, "no Close went out for it");
+    assert_eq!(
+        app.pending_actions, 1,
+        "original recheck stays in flight; no Close went out"
+    );
+    assert!(app.worktree_remove_wait.is_none());
     serve.abort();
 }
 

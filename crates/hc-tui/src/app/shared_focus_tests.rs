@@ -626,6 +626,7 @@ async fn pending_local_creation_claims_when_inventory_arrives_unless_superseded(
     let _ = serve_until(&mut requests, &app, "t1", false).await;
 
     // Submit local creation for `t3` before it enters inventory.
+    app.register_test_action(crate::operations::ActionId(1), "id-host-a", true);
     app.sizing.record_submit(crate::operations::ActionId(1));
     app.on_operation(Some(crate::operations::Completion {
         id: crate::operations::ActionId(1),

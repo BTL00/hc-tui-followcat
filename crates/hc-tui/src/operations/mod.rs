@@ -428,11 +428,20 @@ pub struct Written {
     pub herdr_app_warning: Option<String>,
 }
 
+/// Events emitted by [`Store`]: either a single completed action or an
+/// unexpected termination of one execution lane.
+pub enum StoreEvent {
+    Completed(Completion),
+    LaneStopped { lane: Lane },
+}
+
 pub struct Store {
     interactive: mpsc::Sender<Request>,
     worktree: mpsc::Sender<Request>,
     transfer: mpsc::Sender<Request>,
     pub results: mpsc::Receiver<Completion>,
+    lane_stopped: mpsc::Receiver<Lane>,
+    lane_stopped_open: bool,
     tasks: [JoinHandle<()>; 3],
 }
 
@@ -456,12 +465,34 @@ fn action_deadline(action: &Action) -> std::time::Duration {
     }
 }
 
+struct LaneGuard {
+    lane: Lane,
+    stopped_tx: mpsc::Sender<Lane>,
+    clean_exit: bool,
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            let _ = self.stopped_tx.try_send(self.lane);
+        }
+    }
+}
+
 fn spawn_lane(
+    lane: Lane,
     open: OpenRpc,
     mut receive: mpsc::Receiver<Request>,
     result_tx: mpsc::Sender<Completion>,
+    lane_stopped_tx: mpsc::Sender<Lane>,
 ) -> JoinHandle<()> {
+    let guard = LaneGuard {
+        lane,
+        stopped_tx: lane_stopped_tx,
+        clean_exit: false,
+    };
     tokio::spawn(async move {
+        let mut guard = guard;
         let mut client = None;
         while let Some(request) = receive.recv().await {
             let id = request.id;
@@ -489,6 +520,7 @@ fn spawn_lane(
                 break;
             }
         }
+        guard.clean_exit = true;
     })
 }
 
@@ -501,16 +533,37 @@ impl Store {
         let (worktree_tx, worktree_rx) = mpsc::channel::<Request>(8);
         let (transfer_tx, transfer_rx) = mpsc::channel::<Request>(8);
         let (result_tx, results) = mpsc::channel(32);
+        let (lane_stopped_tx, lane_stopped) = mpsc::channel(4);
         let tasks = [
-            spawn_lane(open.clone(), interactive_rx, result_tx.clone()),
-            spawn_lane(open.clone(), worktree_rx, result_tx.clone()),
-            spawn_lane(open, transfer_rx, result_tx),
+            spawn_lane(
+                Lane::Interactive,
+                open.clone(),
+                interactive_rx,
+                result_tx.clone(),
+                lane_stopped_tx.clone(),
+            ),
+            spawn_lane(
+                Lane::Worktree,
+                open.clone(),
+                worktree_rx,
+                result_tx.clone(),
+                lane_stopped_tx.clone(),
+            ),
+            spawn_lane(
+                Lane::Transfer,
+                open,
+                transfer_rx,
+                result_tx,
+                lane_stopped_tx,
+            ),
         ];
         Self {
             interactive: interactive_tx,
             worktree: worktree_tx,
             transfer: transfer_tx,
             results,
+            lane_stopped,
+            lane_stopped_open: true,
             tasks,
         }
     }
@@ -521,9 +574,52 @@ impl Store {
             Lane::Worktree => &self.worktree,
             Lane::Transfer => &self.transfer,
         };
-        sender
-            .try_send(request)
-            .map_err(|_| "Actions are busy; try again after the pending action finishes".into())
+        sender.try_send(request).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                "Actions are busy; try again after the pending action finishes".into()
+            }
+            mpsc::error::TrySendError::Closed(_) => "The action worker stopped".into(),
+        })
+    }
+
+    /// Receive either a completed operation or a per-lane unexpected exit.
+    /// Already-queued completions drain before lane-stop notifications so work
+    /// finished prior to a crash is not falsely retired.
+    pub async fn recv_event(&mut self) -> Option<StoreEvent> {
+        if let Ok(item) = self.results.try_recv() {
+            return Some(StoreEvent::Completed(item));
+        }
+        loop {
+            tokio::select! {
+                biased;
+                item = self.results.recv() => {
+                    if let Some(item) = item {
+                        return Some(StoreEvent::Completed(item));
+                    }
+                    if self.lane_stopped_open {
+                        if let Some(lane) = self.lane_stopped.recv().await {
+                            return Some(StoreEvent::LaneStopped { lane });
+                        }
+                        self.lane_stopped_open = false;
+                    }
+                    return None;
+                }
+                lane = self.lane_stopped.recv(), if self.lane_stopped_open => match lane {
+                    Some(lane) => return Some(StoreEvent::LaneStopped { lane }),
+                    None => self.lane_stopped_open = false,
+                },
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn abort_lane_for_test(&self, lane: Lane) {
+        let index = match lane {
+            Lane::Interactive => 0,
+            Lane::Worktree => 1,
+            Lane::Transfer => 2,
+        };
+        self.tasks[index].abort();
     }
 }
 

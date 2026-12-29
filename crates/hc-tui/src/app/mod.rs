@@ -280,10 +280,15 @@ pub struct App {
     /// submitted store request so out-of-order multi-lane completions correlate
     /// explicitly by id.
     actions_submitted: u64,
-    /// In-flight submitted action ids that do NOT mutate the shared layout
-    /// document (worktree/transfer/popup/machine/agent ops), subtracted from
-    /// `pending_actions` so background work never pauses layout/focus settling.
-    in_flight_non_layout: std::collections::BTreeSet<crate::operations::ActionId>,
+    /// Monotonic generation incremented each time `set_operations` installs a
+    /// new [`crate::operations::Store`], fencing out completions from replaced
+    /// stores.
+    store_generation: u64,
+    /// Accepted in-flight requests keyed by [`crate::operations::ActionId`],
+    /// recording each action's submitting core id, store generation, execution
+    /// lane, and whether it mutates the shared layout document.
+    outstanding_actions:
+        std::collections::BTreeMap<crate::operations::ActionId, shared::OutstandingAction>,
     /// The remove action's close-and-wait state between the confirm and
     /// the git removal.
     worktree_remove_wait: Option<worktree_remove::RemoveWait>,

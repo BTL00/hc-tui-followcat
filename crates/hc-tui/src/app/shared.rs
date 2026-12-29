@@ -1,7 +1,18 @@
 //! Own-document writes and confirmed-version fencing, never foreign writes.
 use super::*;
-use crate::operations::{Action, ActionId, Change, Completion, Edit, Outcome, Request, Store};
+use crate::operations::{
+    Action, ActionId, Change, Completion, Edit, Lane, Outcome, Request, Store, StoreEvent,
+};
 use hc_proto::watch::{DocKey, Document, Link, OpenRpc};
+
+/// Ownership metadata for one accepted in-flight [`Store`] request.
+#[derive(Debug, Clone)]
+pub(super) struct OutstandingAction {
+    pub(super) core: String,
+    pub(super) store_gen: u64,
+    pub(super) lane: Lane,
+    pub(super) affects_layout: bool,
+}
 
 pub(super) fn key() -> DocKey {
     DocKey {
@@ -15,6 +26,8 @@ impl App {
         if self.sync_core_drift() {
             return;
         }
+        self.retire_all_outstanding_actions();
+        self.store_generation = self.store_generation.saturating_add(1);
         self.start_seen_worker(open.clone());
         self.start_reap_worker(open.clone());
         self.start_waiting_worker(open.clone());
@@ -31,8 +44,81 @@ impl App {
     /// Non-layout background operations (worktrees, image uploads, popups,
     /// machine/agent RPCs) do not hold back focus or geometry reconciliation.
     pub(super) fn pending_layout_actions(&self) -> usize {
-        self.pending_actions
-            .saturating_sub(self.in_flight_non_layout.len())
+        self.outstanding_actions
+            .values()
+            .filter(|entry| entry.affects_layout)
+            .count()
+    }
+
+    /// Retire per-action UI and sizing side state owned by a single `ActionId`.
+    fn retire_action_state(&mut self, id: ActionId) {
+        self.sizing.on_action_failed(id);
+        self.pending_image_targets.remove(&id);
+        self.popup_pending
+            .take_if(|pending| pending.action_id == id);
+        self.machine_login
+            .take_if(|login| !login.started() && login.action_id == Some(id));
+        if self
+            .worktree_pending
+            .take_if(|step| step.id == id)
+            .is_some()
+        {
+            match &mut self.worktree {
+                Some(crate::chrome::worktree::WorktreeOverlay::Create(create)) => {
+                    create.creating = false;
+                }
+                Some(crate::chrome::worktree::WorktreeOverlay::Open(open)) => {
+                    open.opening = false;
+                }
+                Some(crate::chrome::worktree::WorktreeOverlay::Remove(remove)) => {
+                    remove.removing = false;
+                }
+                None => {}
+            }
+        }
+        if self
+            .worktree_remove_wait
+            .take_if(|wait| wait.close_id == id)
+            .is_some()
+            && let Some(crate::chrome::worktree::WorktreeOverlay::Remove(remove)) =
+                &mut self.worktree
+        {
+            remove.removing = false;
+        }
+    }
+
+    fn retire_all_outstanding_actions(&mut self) {
+        let ids: Vec<ActionId> = self.outstanding_actions.keys().copied().collect();
+        self.outstanding_actions.clear();
+        self.pending_actions = 0;
+        for id in ids {
+            self.retire_action_state(id);
+        }
+    }
+
+    /// Retire every in-flight action whose submitting core no longer matches
+    /// the active `view.core`, leaving any actions submitted on the current
+    /// core intact.
+    pub(super) fn retire_stale_core_actions(&mut self) {
+        let current_core = self
+            .view
+            .core
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or_default();
+        let stale: Vec<ActionId> = self
+            .outstanding_actions
+            .iter()
+            .filter_map(|(&id, entry)| (entry.core != current_core).then_some(id))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for id in stale {
+            self.outstanding_actions.remove(&id);
+            self.retire_action_state(id);
+        }
+        self.pending_actions = self.outstanding_actions.len();
     }
 
     /// Whether the store took the action, returning its explicit [`ActionId`].
@@ -51,7 +137,14 @@ impl App {
             return None;
         }
         let next_id = ActionId(self.actions_submitted.saturating_add(1));
+        let lane = action.lane();
         let affects_layout = action.affects_layout();
+        let core = self
+            .view
+            .core
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
         let result = self
             .operations
             .as_ref()
@@ -59,22 +152,23 @@ impl App {
             .and_then(|store| {
                 store.submit(Request {
                     id: next_id,
-                    core: self
-                        .view
-                        .core
-                        .as_ref()
-                        .map(|c| c.id.clone())
-                        .unwrap_or_default(),
+                    core: core.clone(),
                     action,
                 })
             });
         match result {
             Ok(()) => {
-                self.pending_actions += 1;
                 self.actions_submitted = next_id.0;
-                if !affects_layout {
-                    self.in_flight_non_layout.insert(next_id);
-                }
+                self.outstanding_actions.insert(
+                    next_id,
+                    OutstandingAction {
+                        core,
+                        store_gen: self.store_generation,
+                        lane,
+                        affects_layout,
+                    },
+                );
+                self.pending_actions = self.outstanding_actions.len();
                 self.sizing.record_submit(next_id);
                 Some(next_id)
             }
@@ -85,6 +179,14 @@ impl App {
         }
     }
 
+    pub(super) async fn operation_event(store: &mut Option<Store>) -> Option<StoreEvent> {
+        match store {
+            Some(store) => store.recv_event().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn operation_result(store: &mut Option<Store>) -> Option<Completion> {
         match store {
             Some(store) => store.results.recv().await,
@@ -92,19 +194,73 @@ impl App {
         }
     }
 
-    pub(super) fn on_operation(&mut self, completion: Option<Completion>) {
-        self.pending_actions = self.pending_actions.saturating_sub(1);
+    #[cfg(test)]
+    pub(super) fn register_test_action(
+        &mut self,
+        id: ActionId,
+        core: impl Into<String>,
+        affects_layout: bool,
+    ) {
+        self.outstanding_actions.insert(
+            id,
+            OutstandingAction {
+                core: core.into(),
+                store_gen: self.store_generation,
+                lane: Lane::Interactive,
+                affects_layout,
+            },
+        );
+        self.pending_actions = self.outstanding_actions.len();
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_test_actions(&mut self) {
+        self.outstanding_actions.clear();
+        self.pending_actions = 0;
+    }
+
+    pub(super) fn on_store_event(&mut self, event: Option<StoreEvent>) {
+        match event {
+            Some(StoreEvent::Completed(completion)) => self.on_operation(Some(completion)),
+            Some(StoreEvent::LaneStopped { lane }) => self.on_lane_stopped(lane),
+            None => self.on_operation(None),
+        }
+    }
+
+    pub(super) fn on_lane_stopped(&mut self, lane: Lane) {
         if self.sync_core_drift() {
-            if let Some(completion) = completion {
-                self.in_flight_non_layout.remove(&completion.id);
-                self.pending_image_targets.remove(&completion.id);
+            return;
+        }
+        let affected: Vec<ActionId> = self
+            .outstanding_actions
+            .iter()
+            .filter_map(|(&id, entry)| (entry.lane == lane).then_some(id))
+            .collect();
+        for id in affected {
+            self.outstanding_actions.remove(&id);
+            self.retire_action_state(id);
+        }
+        if lane == Lane::Worktree {
+            self.release_worktree_busy();
+        }
+        self.pending_actions = self.outstanding_actions.len();
+        self.show_notice("Action failed", "The action worker stopped");
+        self.reconcile_published_view();
+    }
+
+    pub(super) fn on_operation(&mut self, completion: Option<Completion>) {
+        if self.sync_core_drift() {
+            if let Some(completion) = completion
+                && self.outstanding_actions.remove(&completion.id).is_some()
+            {
+                self.pending_actions = self.outstanding_actions.len();
+                self.retire_action_state(completion.id);
             }
             return;
         }
-        let Some(Completion { id, result, .. }) = completion else {
+        let Some(Completion { id, core, result }) = completion else {
             self.operations = None;
-            self.pending_actions = 0;
-            self.in_flight_non_layout.clear();
+            self.retire_all_outstanding_actions();
             self.pending_image_targets.clear();
             self.popup_pending = None;
             self.machine_login.take_if(|login| !login.started());
@@ -115,7 +271,24 @@ impl App {
             self.reconcile_published_view();
             return;
         };
-        self.in_flight_non_layout.remove(&id);
+        let Some(entry) = self.outstanding_actions.remove(&id) else {
+            return;
+        };
+        self.pending_actions = self.outstanding_actions.len();
+        let current_core = self
+            .view
+            .core
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or_default();
+        if entry.store_gen != self.store_generation
+            || entry.core != core
+            || current_core != entry.core
+        {
+            self.retire_action_state(id);
+            self.reconcile_published_view();
+            return;
+        }
         let pending_image_target = self.pending_image_targets.remove(&id);
         // The remove wait needs the close to succeed as well as the
         // terminals to leave the inventory.
@@ -262,11 +435,10 @@ impl App {
     }
 
     pub(super) fn retain_confirmed_layout(&mut self) {
+        self.retire_stale_core_actions();
         if let Some((core, stored)) = &self.layout_confirmed {
             if self.view.core.as_ref().is_none_or(|c| &c.id != core) {
                 self.layout_confirmed = None;
-                self.pending_actions = 0;
-                self.in_flight_non_layout.clear();
             } else if self
                 .view
                 .documents

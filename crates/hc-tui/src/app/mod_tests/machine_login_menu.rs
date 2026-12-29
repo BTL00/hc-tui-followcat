@@ -134,6 +134,7 @@ async fn after_the_login_it_returns_to_the_terminal_without_connecting() {
 async fn a_login_terminal_that_never_started_is_forgotten() {
     let mut app = fleet();
     let _rx = operations(&mut app);
+    core_id(&mut app, "core-fake-1");
     choose_by_key(&mut app, remote("host-c"));
     let id = app.popup_pending.as_ref().unwrap().action_id;
     app.on_operation(Some(crate::operations::Completion {

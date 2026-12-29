@@ -44,6 +44,7 @@ impl Pane {
             self.vt = None;
             self.render_cache = None;
             self.initial = None;
+            task.abort();
             drop(attach);
             self.spawn(
                 spec,

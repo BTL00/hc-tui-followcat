@@ -276,6 +276,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
     drop(app);
     drop(terminal);
     drop(guard);
+    crate::app::file_preview_player::shutdown_host_audio_worker();
     result.map_err(|e| e.to_string())?;
     if let Some(error) = app_failure {
         return Err(error);

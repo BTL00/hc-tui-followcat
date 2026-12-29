@@ -9,9 +9,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::file_preview_player::{
     AudioPlayerHandle, FinishedHandle, PlaybackPoll, PlaybackRequest, build_wav_header,
@@ -26,9 +26,10 @@ const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(30);
 const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
 /// Bounded wait for the stderr drainer after a child has already exited.
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(50);
+/// Bounded wait during clean CLI shutdown for active playback teardown/reap.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[cfg_attr(test, allow(dead_code))]
-static HOST_AUDIO_WORKER: OnceLock<HostAudioWorker> = OnceLock::new();
+static HOST_AUDIO_WORKER: Mutex<Option<HostAudioWorker>> = Mutex::new(None);
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn spawn_host_audio_player(
@@ -38,8 +39,39 @@ pub(super) fn spawn_host_audio_player(
     if remaining == 0 {
         return Ok(Box::new(FinishedHandle));
     }
-    let worker = HOST_AUDIO_WORKER.get_or_init(|| HostAudioWorker::new(spawn_platform_backend));
-    Ok(worker.submit(req))
+    submit_in_slot(&HOST_AUDIO_WORKER, req, || {
+        HostAudioWorker::try_new(spawn_platform_backend)
+    })
+}
+
+pub(super) fn shutdown_host_audio_worker() {
+    let worker = {
+        let mut guard = HOST_AUDIO_WORKER
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.take()
+    };
+    if let Some(mut worker) = worker {
+        worker.shutdown_bounded(SHUTDOWN_JOIN_TIMEOUT);
+    }
+}
+
+fn submit_in_slot<F>(
+    slot: &Mutex<Option<HostAudioWorker>>,
+    req: PlaybackRequest,
+    init: F,
+) -> Result<Box<dyn AudioPlayerHandle>, String>
+where
+    F: FnOnce() -> Result<HostAudioWorker, String>,
+{
+    let mut guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.is_none() {
+        *guard = Some(init()?);
+    }
+    Ok(guard
+        .as_ref()
+        .expect("host audio worker initialized")
+        .submit(req))
 }
 
 struct SpawnedBackend {
@@ -64,12 +96,19 @@ struct PendingStart {
     cancelled: Arc<AtomicBool>,
     kill_gate: Arc<Mutex<Option<i32>>>,
     status: Arc<Mutex<PlaybackPoll>>,
+    started_at: Arc<Mutex<Option<Instant>>>,
 }
+
+type ActiveCancel = (Arc<AtomicBool>, Arc<Mutex<Option<i32>>>);
 
 struct WorkerState {
     next_generation: u64,
     stop_up_to: u64,
     pending: Option<PendingStart>,
+    /// Live playback cancellation handle so explicit shutdown can immediately
+    /// cancel in-flight WAV preparation or signal an active child under its
+    /// `kill_gate`.
+    active_cancel: Option<ActiveCancel>,
     shutdown: bool,
 }
 
@@ -78,34 +117,67 @@ struct WorkerShared {
     wake: Condvar,
 }
 
+struct WorkerExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerExitSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        *lock.lock().unwrap_or_else(|err| err.into_inner()) = true;
+        cvar.notify_all();
+    }
+}
+
 struct HostAudioWorker {
     shared: Arc<WorkerShared>,
     thread: Option<JoinHandle<()>>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl HostAudioWorker {
-    fn new<F>(starter: F) -> Self
+    fn try_new<F>(starter: F) -> Result<Self, String>
     where
         F: Fn(&PlaybackRequest, u64, u64, &Arc<AtomicBool>) -> Result<SpawnedBackend, String>
             + Send
             + 'static,
+    {
+        Self::try_new_with_spawn(starter, |f| {
+            std::thread::Builder::new()
+                .name("hc-audio-worker".into())
+                .spawn(f)
+        })
+    }
+
+    fn try_new_with_spawn<F, S>(starter: F, spawn_thread: S) -> Result<Self, String>
+    where
+        F: Fn(&PlaybackRequest, u64, u64, &Arc<AtomicBool>) -> Result<SpawnedBackend, String>
+            + Send
+            + 'static,
+        S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
     {
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState {
                 next_generation: 0,
                 stop_up_to: 0,
                 pending: None,
+                active_cancel: None,
                 shutdown: false,
             }),
             wake: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let starter: BackendStarter = Box::new(starter);
-        let thread = std::thread::Builder::new()
-            .name("hc-audio-worker".into())
-            .spawn(move || worker_loop(worker_shared, starter))
-            .ok();
-        Self { shared, thread }
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exit_signal = Arc::clone(&exited);
+        let thread = spawn_thread(Box::new(move || {
+            let _exit_signal = WorkerExitSignal(exit_signal);
+            worker_loop(worker_shared, starter);
+        }))
+        .map_err(|err| format!("Failed to start audio playback worker: {err}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            exited,
+        })
     }
 
     fn submit(&self, req: PlaybackRequest) -> Box<dyn AudioPlayerHandle> {
@@ -115,7 +187,8 @@ impl HostAudioWorker {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let kill_gate = Arc::new(Mutex::new(None));
-        let status = Arc::new(Mutex::new(PlaybackPoll::Running));
+        let status = Arc::new(Mutex::new(PlaybackPoll::Starting));
+        let started_at = Arc::new(Mutex::new(None));
 
         let generation = {
             let mut state = self
@@ -136,6 +209,7 @@ impl HostAudioWorker {
                 cancelled: Arc::clone(&cancelled),
                 kill_gate: Arc::clone(&kill_gate),
                 status: Arc::clone(&status),
+                started_at: Arc::clone(&started_at),
             }) {
                 superseded.cancelled.store(true, Ordering::Release);
                 *superseded
@@ -153,13 +227,14 @@ impl HostAudioWorker {
             cancelled,
             kill_gate,
             status,
+            started_at,
         })
     }
-}
 
-impl Drop for HostAudioWorker {
-    fn drop(&mut self) {
-        {
+    /// Signals shutdown, cancels any active preparation/child under `kill_gate`,
+    /// and waits up to `timeout` for the worker thread to finish reaping.
+    fn shutdown_bounded(&mut self, timeout: Duration) -> bool {
+        let active_cancel = {
             let mut state = self
                 .shared
                 .state
@@ -170,10 +245,33 @@ impl Drop for HostAudioWorker {
             if let Some(pending) = state.pending.take() {
                 pending.cancelled.store(true, Ordering::Release);
             }
+            state.active_cancel.clone()
+        };
+        if let Some((cancelled, kill_gate)) = active_cancel {
+            cancelled.store(true, Ordering::Release);
+            signal_under_gate(&kill_gate);
         }
         self.shared.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let (lock, cvar) = &*self.exited;
+        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (done, _) = cvar
+            .wait_timeout_while(guard, timeout, |exited| !*exited)
+            .unwrap_or_else(|err| err.into_inner());
+        if *done {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for HostAudioWorker {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.shutdown_bounded(Duration::from_secs(2));
         }
     }
 }
@@ -184,6 +282,7 @@ struct HostWorkerHandle {
     cancelled: Arc<AtomicBool>,
     kill_gate: Arc<Mutex<Option<i32>>>,
     status: Arc<Mutex<PlaybackPoll>>,
+    started_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl AudioPlayerHandle for HostWorkerHandle {
@@ -194,19 +293,20 @@ impl AudioPlayerHandle for HostWorkerHandle {
             .clone()
     }
 
+    fn started_at(&self) -> Option<Instant> {
+        *self
+            .started_at
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     fn stop(&mut self) {
         // Mark cancelled before touching `kill_gate` so a concurrently
-        // finishing spawn cannot publish a PID after we checked.
+        // finishing spawn cannot publish a PID after we checked. Hold
+        // `kill_gate` across the non-blocking `SIGKILL` syscall so the worker
+        // cannot reap the child and allow OS PID reuse before signalling.
         self.cancelled.store(true, Ordering::Release);
-        let pid = {
-            let mut gate = self.kill_gate.lock().unwrap_or_else(|err| err.into_inner());
-            gate.take()
-        };
-        if let Some(pid) = pid {
-            // Non-blocking immediate audio cutoff; child reaping and temp WAV
-            // cleanup happen asynchronously on the background worker thread.
-            send_sigkill(pid);
-        }
+        signal_under_gate(&self.kill_gate);
         {
             let mut state = self
                 .shared
@@ -247,15 +347,25 @@ struct RunningPlayback {
 impl RunningPlayback {
     fn terminate_and_reap(mut self) {
         self.cancelled.store(true, Ordering::Release);
-        let pid = {
-            let mut gate = self.kill_gate.lock().unwrap_or_else(|err| err.into_inner());
-            gate.take()
-        };
-        if let Some(pid) = pid {
-            send_sigkill(pid);
-        }
+        signal_under_gate(&self.kill_gate);
+        // `kill_gate` is now `None` and unlocked; blocking `wait()` runs
+        // exclusively on the worker thread with zero risk of a concurrent
+        // caller signalling a recycled PID.
         let _ = self.child.wait();
         // `_temp_wav` drops here, strictly after `afplay` has been reaped.
+    }
+}
+
+/// Takes any live PID under `kill_gate` and delivers a non-blocking `SIGKILL`
+/// while still holding the mutex so reaping (`try_wait()`/`wait()`) is
+/// strictly serialized after the signal syscall returns.
+fn signal_under_gate(kill_gate: &Mutex<Option<i32>>) -> bool {
+    let mut gate = kill_gate.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(pid) = gate.take() {
+        send_sigkill(pid);
+        true
+    } else {
+        false
     }
 }
 
@@ -272,6 +382,11 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                     || running.cancelled.load(Ordering::Acquire)
             };
             if should_stop {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .active_cancel = None;
                 if let Some(running) = active.take() {
                     running.terminate_and_reap();
                 }
@@ -305,6 +420,11 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                     let _ = shared.wake.wait_timeout(state, ACTIVE_POLL_INTERVAL);
                 }
                 Ok(Some(exit_status)) => {
+                    shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .active_cancel = None;
                     let running = active.take().expect("active playback present");
                     let poll = if exit_status.success() || running.cancelled.load(Ordering::Acquire)
                     {
@@ -319,6 +439,11 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                     *running.status.lock().unwrap_or_else(|err| err.into_inner()) = poll;
                 }
                 Err(err) => {
+                    shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .active_cancel = None;
                     let running = active.take().expect("active playback present");
                     let poll = if running.cancelled.load(Ordering::Acquire) {
                         PlaybackPoll::Finished
@@ -341,6 +466,10 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                     {
                         continue;
                     }
+                    state.active_cancel = Some((
+                        Arc::clone(&pending.cancelled),
+                        Arc::clone(&pending.kill_gate),
+                    ));
                     break Some(pending);
                 }
                 if state.shutdown {
@@ -384,20 +513,22 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                         || pending.generation <= state.stop_up_to
                 };
                 if superseded {
-                    let pid = {
-                        let mut gate = pending
-                            .kill_gate
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner());
-                        gate.take()
-                    };
-                    if let Some(pid) = pid {
-                        send_sigkill(pid);
-                    } else {
+                    shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .active_cancel = None;
+                    if !signal_under_gate(&pending.kill_gate) {
                         let _ = spawned.child.kill();
                     }
                     let _ = spawned.child.wait();
                 } else {
+                    *pending
+                        .started_at
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()) = Some(Instant::now());
+                    *pending.status.lock().unwrap_or_else(|err| err.into_inner()) =
+                        PlaybackPoll::Running;
                     active = Some(RunningPlayback {
                         generation: pending.generation,
                         player_name: spawned.player_name,
@@ -412,6 +543,11 @@ fn worker_loop(shared: Arc<WorkerShared>, starter: BackendStarter) {
                 }
             }
             Err(err) => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .active_cancel = None;
                 if !pending.cancelled.load(Ordering::Acquire) {
                     *pending.status.lock().unwrap_or_else(|err| err.into_inner()) =
                         PlaybackPoll::Failed(err);
@@ -711,7 +847,7 @@ mod tests {
         let started = Arc::new(Mutex::new(Vec::<u64>::new()));
         let started_clone = Arc::clone(&started);
 
-        let worker = HostAudioWorker::new(move |req, _offset, _remaining, _cancelled| {
+        let worker = HostAudioWorker::try_new(move |req, _offset, _remaining, _cancelled| {
             let mut log = started_clone.lock().unwrap();
             log.push(req.start_ms);
             let first = log.len() == 1;
@@ -738,7 +874,8 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 _temp_wav: None,
             })
-        });
+        })
+        .expect("worker starts");
 
         let mut h1 = worker.submit(sample_req(0));
         entered_rx
@@ -757,7 +894,11 @@ mod tests {
         let _ = release_tx.send(());
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while h5.poll_status() == PlaybackPoll::Running && Instant::now() < deadline {
+        while matches!(
+            h5.poll_status(),
+            PlaybackPoll::Starting | PlaybackPoll::Running
+        ) && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(h5.poll_status(), PlaybackPoll::Finished);
@@ -774,7 +915,7 @@ mod tests {
     #[test]
     fn stop_returns_immediately_without_blocking_on_child_wait() {
         let (spawned_tx, spawned_rx) = mpsc::channel();
-        let worker = HostAudioWorker::new(move |_req, _offset, _remaining, _cancelled| {
+        let worker = HostAudioWorker::try_new(move |_req, _offset, _remaining, _cancelled| {
             let mut child = Command::new("sh")
                 .args(["-c", "sleep 30"])
                 .stdin(Stdio::null())
@@ -791,7 +932,8 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 _temp_wav: None,
             })
-        });
+        })
+        .expect("worker starts");
 
         let mut handle = worker.submit(sample_req(0));
         spawned_rx
@@ -808,7 +950,7 @@ mod tests {
 
     #[test]
     fn verbose_stderr_on_failure_drains_without_deadlock_and_surfaces_first_line() {
-        let worker = HostAudioWorker::new(move |_req, _offset, _remaining, _cancelled| {
+        let worker = HostAudioWorker::try_new(move |_req, _offset, _remaining, _cancelled| {
             // Emit >128 KiB to stderr (larger than Linux pipe buffer) before failing.
             let mut child = Command::new("sh")
                 .args([
@@ -828,13 +970,16 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 _temp_wav: None,
             })
-        });
+        })
+        .expect("worker starts");
 
         let mut handle = worker.submit(sample_req(0));
         let deadline = Instant::now() + Duration::from_secs(3);
         let status = loop {
             let poll = handle.poll_status();
-            if poll != PlaybackPoll::Running || Instant::now() >= deadline {
+            if !matches!(poll, PlaybackPoll::Starting | PlaybackPoll::Running)
+                || Instant::now() >= deadline
+            {
                 break poll;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -842,6 +987,217 @@ mod tests {
         assert_eq!(
             status,
             PlaybackPoll::Failed("stub-audio: audio device busy".into())
+        );
+    }
+
+    #[test]
+    fn starting_state_holds_progress_until_backend_publishes_started_at() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let worker = Arc::new(
+            HostAudioWorker::try_new(move |_req, _offset, _remaining, _cancelled| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+                let mut child = Command::new("sh")
+                    .args(["-c", "sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let stderr_rx = spawn_stderr_drain(child.stderr.take());
+                Ok(SpawnedBackend {
+                    player_name: "stub",
+                    child,
+                    stderr_rx,
+                    #[cfg(target_os = "macos")]
+                    _temp_wav: None,
+                })
+            })
+            .expect("worker starts"),
+        );
+
+        let (temp_pcm, mut pcm_file) =
+            super::super::file_preview_audio::create_private_temp_file("pcm").unwrap();
+        pcm_file.write_all(&vec![0u8; 160_000]).unwrap();
+        drop(pcm_file);
+        let loaded = super::super::file_preview_audio::LoadedAudio::new(
+            "WAV",
+            8_000,
+            1,
+            10_000,
+            160_000,
+            160_000,
+            vec![0; 16],
+            Arc::new(temp_pcm),
+        );
+        let mut state = super::super::file_preview_player::AudioPreviewState::new(loaded);
+        let worker_for_spawner = Arc::clone(&worker);
+        let spawner: super::super::file_preview_player::AudioPlayerSpawner =
+            Arc::new(move |req| Ok(worker_for_spawner.submit(req)));
+
+        let t0 = Instant::now();
+        state.play(t0, &spawner);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered backend startup");
+
+        // While backend preparation is still blocked in Starting, progress must
+        // not drift forward even as wall-clock time advances.
+        assert_eq!(
+            state.position_ms(t0 + Duration::from_secs(3)),
+            0,
+            "progress clock must stay at base position during backend startup"
+        );
+        let before_release = Instant::now();
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            state.tick(Instant::now());
+            if state.position_ms(Instant::now() + Duration::from_millis(500)) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pos_after = state.position_ms(before_release + Duration::from_millis(500));
+        assert!(
+            pos_after > 0 && pos_after <= 500,
+            "once Running, progress must measure from actual start: {pos_after}ms"
+        );
+        state.stop();
+    }
+
+    #[test]
+    fn thread_spawn_failure_propagates_error_without_caching_dead_worker() {
+        let slot: Mutex<Option<HostAudioWorker>> = Mutex::new(None);
+        let err = match submit_in_slot(&slot, sample_req(0), || {
+            HostAudioWorker::try_new_with_spawn(
+                |_req, _offset, _remaining, _cancelled| Err("unused".into()),
+                |_f| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "resource temporarily unavailable",
+                    ))
+                },
+            )
+        }) {
+            Ok(_) => panic!("thread spawn failure must return Err"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("Failed to start audio playback worker"),
+            "{err}"
+        );
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "failed startup must never cache a dead worker"
+        );
+
+        // A later attempt on the same slot recovers cleanly.
+        let mut handle = submit_in_slot(&slot, sample_req(0), || {
+            HostAudioWorker::try_new(|_req, _offset, _remaining, _cancelled| {
+                let mut child = Command::new("sh")
+                    .args(["-c", "exit 0"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let stderr_rx = spawn_stderr_drain(child.stderr.take());
+                Ok(SpawnedBackend {
+                    player_name: "stub",
+                    child,
+                    stderr_rx,
+                    #[cfg(target_os = "macos")]
+                    _temp_wav: None,
+                })
+            })
+        })
+        .expect("subsequent start succeeds");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(
+            handle.poll_status(),
+            PlaybackPoll::Starting | PlaybackPoll::Running
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.poll_status(), PlaybackPoll::Finished);
+    }
+
+    #[test]
+    fn shutdown_bounded_cancels_startup_prep_and_reaps_running_child_promptly() {
+        // Case 1: quit during slow WAV preparation / startup.
+        let (prep_tx, prep_rx) = mpsc::channel();
+        let mut prep_worker =
+            HostAudioWorker::try_new(move |_req, _offset, _remaining, cancelled| {
+                let _ = prep_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !cancelled.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("cancelled".into())
+            })
+            .expect("prep worker starts");
+        let _h = prep_worker.submit(sample_req(0));
+        prep_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered prep");
+        let started = Instant::now();
+        assert!(
+            prep_worker.shutdown_bounded(Duration::from_secs(2)),
+            "bounded shutdown must finish cleanly when prep respects cancellation"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown during prep took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Case 2: quit while a backend child is actively running.
+        let (child_tx, child_rx) = mpsc::channel();
+        let mut run_worker =
+            HostAudioWorker::try_new(move |_req, _offset, _remaining, _cancelled| {
+                let mut child = Command::new("sh")
+                    .args(["-c", "sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let stderr_rx = spawn_stderr_drain(child.stderr.take());
+                let _ = child_tx.send(());
+                Ok(SpawnedBackend {
+                    player_name: "stub",
+                    child,
+                    stderr_rx,
+                    #[cfg(target_os = "macos")]
+                    _temp_wav: None,
+                })
+            })
+            .expect("run worker starts");
+        let mut h2 = run_worker.submit(sample_req(0));
+        child_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("child spawned");
+        let wait_running = Instant::now() + Duration::from_secs(2);
+        while h2.poll_status() == PlaybackPoll::Starting && Instant::now() < wait_running {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        assert!(
+            run_worker.shutdown_bounded(Duration::from_secs(2)),
+            "bounded shutdown must terminate and reap running child promptly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown during playback took too long: {:?}",
+            started.elapsed()
         );
     }
 }

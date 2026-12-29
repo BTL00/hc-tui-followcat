@@ -2,7 +2,7 @@
 //! is recorded, never run; output, exit and the version check are fed as
 //! events. Process-group behaviour itself is covered in `update_run_tests`.
 use super::*;
-use crate::app::install_flow::Seams;
+use crate::app::install_flow::{InstallProcess, Seams};
 use crate::app::update_flow::UpdateEvent;
 use crate::chrome::update_modal::Phase;
 use crate::test_support::TestDir;
@@ -21,15 +21,17 @@ fn seams(record: &Arc<Mutex<Record>>) -> Seams {
     let spawned = Arc::clone(record);
     let signalled = Arc::clone(record);
     let probed = Arc::clone(record);
+    let signal: crate::app::install_flow::SignalFn = Arc::new(move |pgid, sig| {
+        signalled.lock().unwrap().signals.push((pgid, sig));
+    });
     Seams {
         spawn: Arc::new(move |plan, _events, _generation| {
             spawned.lock().unwrap().plans.push(plan.clone());
-            Ok(4242)
+            Ok(InstallProcess::Mock {
+                pgid: 4242,
+                signal: Arc::clone(&signal),
+            })
         }),
-        signal: Arc::new(move |pgid, signal| {
-            signalled.lock().unwrap().signals.push((pgid, signal))
-        }),
-        alive: Arc::new(|_| false),
         probe: Arc::new(move |_bin| {
             let version = probed.lock().unwrap().probe.clone();
             Box::pin(async move { version })
@@ -415,7 +417,15 @@ async fn dropping_app_signals_running_installer_pgid_but_not_completed_install()
         let mut app = offered(&dir, &record);
         press(&mut app, Key::Enter);
         assert_eq!(phase(&app), Some(Phase::Updating));
-        assert_eq!(app.install.as_ref().unwrap().pgid, Some(4242));
+        assert_eq!(
+            app.install
+                .as_ref()
+                .unwrap()
+                .process
+                .as_ref()
+                .and_then(InstallProcess::pgid),
+            Some(4242)
+        );
     }
     assert_eq!(
         record.lock().unwrap().signals,
@@ -436,10 +446,9 @@ async fn dropping_app_signals_running_installer_pgid_but_not_completed_install()
             generation,
             code: Some(0),
         });
-        assert_eq!(
-            app.install.as_ref().unwrap().pgid,
-            None,
-            "Exited must clear pgid so a recycled PGID can never be signaled"
+        assert!(
+            app.install.as_ref().unwrap().process.is_none(),
+            "Exited must clear process handle so a recycled PGID can never be signaled"
         );
     }
     assert!(

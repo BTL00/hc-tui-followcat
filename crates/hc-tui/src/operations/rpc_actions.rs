@@ -8,7 +8,11 @@ use hc_proto::{
 };
 use serde_json::json;
 
-pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcome, String> {
+pub(super) async fn run_action(
+    client: &Client,
+    action: Action,
+    scrollback_expiry: &ScrollbackExpiry,
+) -> Result<Outcome, String> {
     match action {
         Action::RenamePane {
             terminal,
@@ -258,7 +262,20 @@ pub(super) async fn run_action(client: &Client, action: Action) -> Result<Outcom
             env,
             size,
             display,
-        } => edit_scrollback_popup(client, &content, line, cwd, machine, env, size, display).await,
+        } => {
+            edit_scrollback_popup(
+                client,
+                scrollback_expiry,
+                &content,
+                line,
+                cwd,
+                machine,
+                env,
+                size,
+                display,
+            )
+            .await
+        }
         Action::PeekKeep {
             edit,
             terminal,
@@ -488,8 +505,12 @@ pub(super) async fn verify_incarnation(
 }
 
 /// Creates a private (`0700` dir, `0600` file) scrollback snapshot from stdin
-/// (`machine.exec` `input`), sweeps stale unclaimed directories, arms a bounded
-/// remote-side expiry for unclaimed snapshots, and prints the file path.
+/// (`machine.exec` `input`), sweeps stale unclaimed directories, creates the
+/// `.unclaimed` ownership marker, and prints the file path.
+///
+/// Expiry of unclaimed snapshots is scheduled by the client (`ScrollbackExpiry`)
+/// rather than a background subshell here because `herdr-core`'s `machine.exec`
+/// kills its entire process group as soon as the script exits.
 const SCROLLBACK_WRITE_SCRIPT: &str = r#"umask 077
 tmp="${TMPDIR:-/tmp}"
 find "${tmp%/}" -maxdepth 1 -type d -name 'hc-scrollback.*' -mmin +5 2>/dev/null | while IFS= read -r stale; do
@@ -502,8 +523,6 @@ if ! cat > "$file"; then
   rm -rf "$dir"
   exit 1
 fi
-ttl="${HC_SCROLLBACK_TTL_SECS:-120}"
-( sleep "$ttl"; [ -f "$dir/.unclaimed" ] && rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$file""#;
 
 /// Opens `$1` in `$VISUAL` / `$EDITOR` (or a terminal fallback) at optional
@@ -557,17 +576,72 @@ esac"#;
 
 /// Positively identifies `terminal.run` errors that guarantee the core did NOT
 /// start an editor terminal (either rejected locally before transmission or
-/// explicitly refused with a JSON-RPC error). Every other error (`Shape`,
-/// `Timeout`, `Closed`, `Protocol`) is treated as ambiguous so eager cleanup
-/// never deletes a snapshot whose editor may already be opening.
+/// explicitly refused pre-spawn with a known refusal JSON-RPC error). Routed
+/// relay errors (`unavailable`, `"lost the line"`, `timeout`, `internal`,
+/// `cancelled`, unknown `-32000` replies) and `Shape`/`Timeout`/`Closed`/
+/// `Protocol` are treated as ambiguous so eager cleanup never deletes a
+/// snapshot whose editor may already be opening; client-side deferred expiry
+/// cleans up unclaimed directories after the TTL instead.
 fn is_definitive_run_refusal(err: &hc_proto::client::CallError) -> bool {
-    matches!(
-        err,
-        hc_proto::client::CallError::Rpc(_)
-            | hc_proto::client::CallError::Unsupported { .. }
-            | hc_proto::client::CallError::TooLarge { .. }
-            | hc_proto::client::CallError::Full
-    )
+    match err {
+        hc_proto::client::CallError::Unsupported { .. }
+        | hc_proto::client::CallError::TooLarge { .. }
+        | hc_proto::client::CallError::Full => true,
+        hc_proto::client::CallError::Rpc(rpc) => {
+            if rpc.message.starts_with("lost the line") {
+                return false;
+            }
+            if matches!(rpc.code, -32602..=-32600) {
+                return true;
+            }
+            matches!(
+                rpc.kind(),
+                Some(
+                    "invalid_params"
+                        | "method_not_found"
+                        | "denied"
+                        | "permission_denied"
+                        | "not_found"
+                        | "conflict"
+                        | "unsupported"
+                        | "too_large"
+                        | "limit"
+                        | "bad_request"
+                        | "failed_precondition"
+                        | "needs_login"
+                        | "needs_update"
+                        | "spawn_failed"
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
+struct UnclaimedSnapshotGuard {
+    expiry: ScrollbackExpiry,
+    pending: Option<(String, Option<String>)>,
+}
+
+impl UnclaimedSnapshotGuard {
+    fn arm(expiry: &ScrollbackExpiry, path: String, machine: Option<String>) -> Self {
+        Self {
+            expiry: expiry.clone(),
+            pending: Some((path, machine)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for UnclaimedSnapshotGuard {
+    fn drop(&mut self) {
+        if let Some((path, machine)) = self.pending.take() {
+            self.expiry.schedule(path, machine);
+        }
+    }
 }
 
 const SCROLLBACK_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -577,6 +651,7 @@ const SCROLLBACK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::fro
 #[allow(clippy::too_many_arguments)]
 async fn edit_scrollback_popup(
     client: &Client,
+    scrollback_expiry: &ScrollbackExpiry,
     content: &[u8],
     line: Option<u32>,
     cwd: Option<String>,
@@ -624,6 +699,12 @@ async fn edit_scrollback_popup(
         .map(str::to_owned)
         .ok_or_else(|| "Scrollback snapshot returned an invalid temporary path".to_owned())?;
 
+    // Arm deferred client-side expiry immediately so even an outer timeout or
+    // cancellation during `terminal.run` schedules bounded cleanup of an
+    // unclaimed snapshot.
+    let mut snapshot_guard =
+        UnclaimedSnapshotGuard::arm(scrollback_expiry, path.clone(), machine.clone());
+
     let params = hc_proto::terminal::RunParams {
         argv: vec![
             "sh".into(),
@@ -647,15 +728,18 @@ async fn edit_scrollback_popup(
     };
 
     match tokio::time::timeout(SCROLLBACK_RUN_TIMEOUT, client.terminal_run(params)).await {
-        Ok(Ok(ran)) => Ok(Outcome::Ran(ran.terminal.address, ran.terminal.created_ms)),
+        Ok(Ok(ran)) => {
+            snapshot_guard.disarm();
+            Ok(Outcome::Ran(ran.terminal.address, ran.terminal.created_ms))
+        }
         Ok(Err(err)) => {
-            // Only remove the temporary snapshot when `terminal.run` failed
-            // definitively before spawning an editor popup. Undecodable replies
-            // (`Shape`), timeouts, closed wires, and protocol errors are
-            // ambiguous — the core may have already started the editor, while
-            // unclaimed snapshots expire remotely on their own.
+            // Only remove immediately when `terminal.run` failed definitively
+            // before spawning an editor popup. Ambiguous failures keep
+            // `snapshot_guard` armed so client-side deferred expiry cleans up
+            // the directory after TTL if no editor claimed `.unclaimed`.
             if is_definitive_run_refusal(&err) {
-                cleanup_scrollback_file(client, path, machine).await;
+                snapshot_guard.disarm();
+                let _ = cleanup_scrollback_file(client, path, machine).await;
             }
             Err(format!(
                 "Scrollback editor popup failed: {err}; the request was not replayed"
@@ -668,19 +752,45 @@ async fn edit_scrollback_popup(
     }
 }
 
-async fn cleanup_scrollback_file(client: &Client, path: String, machine: Option<String>) {
+async fn cleanup_scrollback_file(client: &Client, path: String, machine: Option<String>) -> bool {
     let cleanup_params = json!({
         "argv": ["sh", "-c", SCROLLBACK_CLEANUP_SCRIPT, "sh", path],
         "on": machine,
         "timeout": SCROLLBACK_CLEANUP_TIMEOUT.as_secs_f64(),
     });
-    let _ = client
-        .call_timeout(
-            "machine.exec",
-            Some(cleanup_params),
-            SCROLLBACK_CLEANUP_TIMEOUT,
-        )
-        .await;
+    matches!(
+        client
+            .call_timeout(
+                "machine.exec",
+                Some(cleanup_params),
+                SCROLLBACK_CLEANUP_TIMEOUT,
+            )
+            .await,
+        Ok(ref res) if !res["timed_out"].as_bool().unwrap_or(false) && res["code"].as_i64() == Some(0)
+    )
+}
+
+/// Executes client-owned deferred cleanup for an unclaimed scrollback snapshot,
+/// retrying briefly if the RPC link is transiently offline.
+pub(super) async fn cleanup_unclaimed_scrollback_with_retry(
+    open: &hc_proto::watch::OpenRpc,
+    path: String,
+    machine: Option<String>,
+) {
+    let retry_delays = [
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
+    ];
+    for attempt in 0..=retry_delays.len() {
+        if let Ok(client) = open().await
+            && cleanup_scrollback_file(&client, path.clone(), machine.clone()).await
+        {
+            return;
+        }
+        if let Some(delay) = retry_delays.get(attempt) {
+            tokio::time::sleep(*delay).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -765,15 +875,15 @@ mod scrollback_script_tests {
     }
 
     #[test]
-    fn scrollback_unclaimed_snapshot_expires_and_editor_handoff_protects_claimed_dir() {
+    fn scrollback_cleanup_script_removes_unclaimed_and_spares_claimed_dir() {
         let dir = crate::test_support::TestDir::new("hctui-sb-ttl");
 
-        // 1. Unclaimed snapshot returns immediately and expires remotely after TTL.
+        // 1. Write script creates `scrollback.txt` + `.unclaimed` cleanly without
+        //    spawning any background reaper subshell.
         let started = Instant::now();
         let mut child = Command::new("sh")
             .args(["-c", SCROLLBACK_WRITE_SCRIPT])
             .env("TMPDIR", dir.path())
-            .env("HC_SCROLLBACK_TTL_SECS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -788,29 +898,35 @@ mod scrollback_script_tests {
         let out = child.wait_with_output().expect("wait write script");
         assert!(out.status.success(), "{out:?}");
         assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "write script must not block waiting on background TTL reaper"
+            started.elapsed() < Duration::from_secs(2),
+            "write script must return promptly"
         );
         let unclaimed_file = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         let unclaimed_dir = unclaimed_file.parent().unwrap().to_path_buf();
         assert!(unclaimed_file.exists());
         assert!(unclaimed_dir.join(".unclaimed").exists());
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while unclaimed_dir.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // Cleanup script removes an unclaimed snapshot directory.
+        let cleanup_unclaimed = Command::new("sh")
+            .args([
+                "-c",
+                SCROLLBACK_CLEANUP_SCRIPT,
+                "sh",
+                unclaimed_file.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run cleanup script on unclaimed dir");
+        assert!(cleanup_unclaimed.status.success());
         assert!(
             !unclaimed_dir.exists(),
-            "unclaimed snapshot directory must expire remotely"
+            "cleanup script must remove an unclaimed snapshot directory"
         );
 
         // 2. Claimed snapshot (`.unclaimed` removed by editor handoff) survives
-        //    both TTL expiry AND a raced cleanup script invocation.
+        //    a raced cleanup script invocation.
         let mut child2 = Command::new("sh")
             .args(["-c", SCROLLBACK_WRITE_SCRIPT])
             .env("TMPDIR", dir.path())
-            .env("HC_SCROLLBACK_TTL_SECS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -826,10 +942,8 @@ mod scrollback_script_tests {
         assert!(out2.status.success(), "{out2:?}");
         let claimed_file = std::path::PathBuf::from(String::from_utf8_lossy(&out2.stdout).trim());
         let claimed_dir = claimed_file.parent().unwrap().to_path_buf();
-        // Simulate editor handoff removing `.unclaimed`.
         std::fs::remove_file(claimed_dir.join(".unclaimed")).unwrap();
 
-        // A raced `SCROLLBACK_CLEANUP_SCRIPT` must NOT remove a claimed dir.
         let cleanup_out = Command::new("sh")
             .args([
                 "-c",
@@ -844,23 +958,28 @@ mod scrollback_script_tests {
             claimed_file.exists(),
             "cleanup script must not delete a snapshot already claimed by the editor"
         );
-
-        // Wait past the 1-second TTL: claimed snapshot must still survive.
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(
-            claimed_file.exists(),
-            "TTL reaper must not delete a snapshot claimed by the editor"
-        );
     }
 
     #[test]
-    fn definitive_run_refusal_treats_shape_and_transport_errors_as_ambiguous() {
+    fn definitive_run_refusal_treats_shape_relay_and_transport_errors_as_ambiguous() {
         use hc_proto::client::CallError;
         use hc_proto::jsonrpc::RpcError;
 
+        assert!(is_definitive_run_refusal(&CallError::Rpc(RpcError::new(
+            -32000,
+            "permission_denied",
+            "refused",
+            "",
+        ))));
+        assert!(is_definitive_run_refusal(&CallError::Rpc(RpcError::new(
+            -32000,
+            "invalid_params",
+            "bad argv",
+            "",
+        ))));
         assert!(is_definitive_run_refusal(&CallError::Rpc(RpcError {
-            code: -32000,
-            message: "refused".into(),
+            code: -32602,
+            message: "invalid params".into(),
             data: None,
         })));
         assert!(is_definitive_run_refusal(&CallError::Unsupported {
@@ -869,6 +988,26 @@ mod scrollback_script_tests {
         }));
         assert!(is_definitive_run_refusal(&CallError::TooLarge { size: 10 }));
         assert!(is_definitive_run_refusal(&CallError::Full));
+
+        // Routed relay failures, timeouts, internal errors, and unknown -32000
+        // RPC errors are ambiguous: the remote may still have spawned the editor.
+        assert!(!is_definitive_run_refusal(&CallError::Rpc(RpcError::new(
+            -32000,
+            "unavailable",
+            "lost the line to host-a",
+            "",
+        ))));
+        assert!(!is_definitive_run_refusal(&CallError::Rpc(RpcError::new(
+            -32000,
+            "internal",
+            "forward timed out",
+            "",
+        ))));
+        assert!(!is_definitive_run_refusal(&CallError::Rpc(RpcError {
+            code: -32000,
+            message: "unknown runtime error".into(),
+            data: None,
+        })));
 
         let shape_err = serde_json::from_str::<u32>("not-a-number").unwrap_err();
         assert!(

@@ -602,7 +602,36 @@ async fn single_lane_stop_retires_only_affected_lane_and_surfaces_notice() {
         Some("Action failed")
     );
 
-    // Subsequent submissions to the dead Worktree lane are refused cleanly.
+    // First crash auto-respawns the Worktree lane so subsequent submissions recover.
+    let recovered = app.try_submit_action(crate::operations::Action::WorktreePrepare {
+        kind: crate::operations::WorktreeKind::New,
+        workspace_id: "ws-1".into(),
+        machine: None,
+        folder: "/tmp/repo".into(),
+        directory: "/tmp/wt".into(),
+        home: None,
+    });
+    assert!(
+        recovered.is_some(),
+        "respawned Worktree lane must accept subsequent work"
+    );
+    assert_eq!(app.pending_actions, 2);
+
+    // Exhaust the remaining crash-loop budget (3 respawns total); the 4th stop
+    // stays failed closed so a crash loop cannot spin forever.
+    for _ in 0..3 {
+        app.operations
+            .as_ref()
+            .unwrap()
+            .abort_lane_for_test(crate::operations::Lane::Worktree);
+        let ev = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            App::operation_event(&mut app.operations),
+        )
+        .await
+        .expect("lane stop event arrives");
+        app.on_store_event(ev);
+    }
     let refused = app.try_submit_action(crate::operations::Action::WorktreePrepare {
         kind: crate::operations::WorktreeKind::New,
         workspace_id: "ws-1".into(),
@@ -611,6 +640,9 @@ async fn single_lane_stop_retires_only_affected_lane_and_surfaces_notice() {
         directory: "/tmp/wt".into(),
         home: None,
     });
-    assert!(refused.is_none());
+    assert!(
+        refused.is_none(),
+        "exhausted crash-loop budget must refuse cleanly"
+    );
     assert_eq!(app.pending_actions, 1);
 }

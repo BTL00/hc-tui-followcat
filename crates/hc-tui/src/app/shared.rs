@@ -93,6 +93,7 @@ impl App {
         self.outstanding_actions.clear();
         self.pending_actions = 0;
         self.cancelled_popup_actions.clear();
+        self.pending_cancelled_popup_kills.clear();
         for id in ids {
             self.retire_action_state(id);
         }
@@ -121,6 +122,72 @@ impl App {
             self.retire_action_state(id);
         }
         self.pending_actions = self.outstanding_actions.len();
+    }
+
+    /// Reaps a popup terminal that arrived after `Esc` cancelled its pending
+    /// request, queueing it for retry on reconnect if the link is momentarily
+    /// offline.
+    pub(super) fn reap_cancelled_popup(&mut self, terminal: String, created_ms: u64) {
+        let online = matches!(self.view.link, Link::Online)
+            && matches!(self.view.rpc, Link::Online)
+            && self.operations.is_some();
+        if online
+            && self
+                .try_submit_action(Action::Kill {
+                    terminal: terminal.clone(),
+                    created_ms,
+                    allow_gone: true,
+                })
+                .is_some()
+        {
+            return;
+        }
+        let core = self
+            .view
+            .core
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        if !core.is_empty() && self.pending_cancelled_popup_kills.len() < 16 {
+            self.pending_cancelled_popup_kills
+                .push((core, terminal, created_ms));
+        }
+    }
+
+    /// Drains any cancelled-popup kills queued during a brief disconnect once
+    /// the same core is back online, discarding entries from a different core.
+    pub(super) fn drain_pending_cancelled_popup_kills(&mut self) {
+        if self.pending_cancelled_popup_kills.is_empty() {
+            return;
+        }
+        let current_core = self
+            .view
+            .core
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or_default();
+        self.pending_cancelled_popup_kills
+            .retain(|(core, _, _)| core == current_core);
+        if !matches!(self.view.link, Link::Online)
+            || !matches!(self.view.rpc, Link::Online)
+            || self.operations.is_none()
+        {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_cancelled_popup_kills);
+        for (core, terminal, created_ms) in pending {
+            if self
+                .try_submit_action(Action::Kill {
+                    terminal: terminal.clone(),
+                    created_ms,
+                    allow_gone: true,
+                })
+                .is_none()
+            {
+                self.pending_cancelled_popup_kills
+                    .push((core, terminal, created_ms));
+            }
+        }
     }
 
     /// Whether the store took the action, returning its explicit [`ActionId`].
@@ -244,6 +311,9 @@ impl App {
         }
         if lane == Lane::Worktree {
             self.release_worktree_busy();
+        }
+        if let Some(store) = self.operations.as_mut() {
+            let _ = store.respawn_lane(lane);
         }
         self.pending_actions = self.outstanding_actions.len();
         self.show_notice("Action failed", "The action worker stopped");

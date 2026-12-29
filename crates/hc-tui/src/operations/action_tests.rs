@@ -229,11 +229,6 @@ async fn workspace_close_kills_each_member_and_persists_after_every_kill() {
             let get = next(&mut core, "terminal.get").await;
             assert_eq!(get["params"]["terminal"], terminal);
             core.reply(&get["id"], record.clone()).await;
-            let foreign = core.read_request().await;
-            assert_eq!(foreign["method"], "doc.get");
-            assert_eq!(foreign["params"]["name"], "herdr-app");
-            core.reply(&foreign["id"], json!({"value":null,"version":0}))
-                .await;
             let kill = next(&mut core, "terminal.kill").await;
             assert_eq!(kill["params"]["terminal"], terminal);
             core.reply(&kill["id"], record).await;
@@ -431,10 +426,6 @@ async fn group_close_revalidates_membership_before_killing_each_target() {
         let recheck1 = next(&mut core, "terminal.get").await;
         core.reply(&recheck1["id"], record_for("t1", 1, "other"))
             .await;
-        let foreign2 = core.read_request().await;
-        assert_eq!(foreign2["params"]["name"], "herdr-app");
-        core.reply(&foreign2["id"], json!({"value":null,"version":0}))
-            .await;
 
         assert!(
             core.try_read_frame().await.is_none(),
@@ -614,6 +605,77 @@ async fn edit_scrollback_cleans_up_temp_file_on_definitive_run_refusal() {
             line: Some(1),
             cwd: None,
             machine: None,
+            env: BTreeMap::new(),
+            size: None,
+            display: None,
+        }))
+        .unwrap();
+    let err = tokio::time::timeout(testcore::DEADLINE, store.results.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .err()
+        .unwrap();
+    assert!(err.contains("Scrollback editor popup failed"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn edit_scrollback_ambiguous_relay_error_schedules_client_deferred_cleanup() {
+    let (core_tx, mut core_rx) = tokio::sync::mpsc::unbounded_channel();
+    let open: hc_proto::watch::OpenRpc = std::sync::Arc::new(move || {
+        let core_tx = core_tx.clone();
+        Box::pin(async move {
+            let (core, read, write) = testcore::pair(64 * 1024);
+            let _ = core_tx.send(core);
+            hc_proto::client::Client::open(read, write, None).await
+        })
+    });
+    let mut store = Store::new_with_scrollback_ttl(open, std::time::Duration::from_millis(80));
+    let temp_path = "/tmp/hc-scrollback.ambig42/scrollback.txt";
+    let server = tokio::spawn(async move {
+        let mut core = core_rx.recv().await.unwrap();
+        hello(&mut core, &["machine.exec", "terminal.run"]).await;
+        let write = next(&mut core, "machine.exec").await;
+        core.reply(
+            &write["id"],
+            json!({
+                "code": 0,
+                "stdout": crate::selection::base64_encode(format!("{temp_path}\n").as_bytes()),
+                "stderr": "",
+                "timed_out": false,
+            }),
+        )
+        .await;
+        let run = next(&mut core, "terminal.run").await;
+        // Routed relay disconnect (`unavailable` / "lost the line") is ambiguous:
+        // eager cleanup must NOT run on this connection.
+        reply_error(&mut core, &run, "unavailable").await;
+
+        // After the client-side TTL elapses, Store's expiry task opens an RPC
+        // client and runs SCROLLBACK_CLEANUP_SCRIPT for the unclaimed snapshot.
+        let mut cleanup_core =
+            tokio::time::timeout(std::time::Duration::from_secs(3), core_rx.recv())
+                .await
+                .expect("client-owned deferred cleanup must trigger after TTL")
+                .unwrap();
+        hello(&mut cleanup_core, &["machine.exec"]).await;
+        let cleanup = next(&mut cleanup_core, "machine.exec").await;
+        assert_eq!(cleanup["params"]["argv"][4], temp_path);
+        cleanup_core
+            .reply(
+                &cleanup["id"],
+                json!({"code": 0, "stdout": "", "stderr": "", "timed_out": false}),
+            )
+            .await;
+    });
+    store
+        .submit(request(Action::EditScrollback {
+            content: b"scrollback line\n".to_vec(),
+            line: Some(1),
+            cwd: None,
+            machine: Some("host-a".into()),
             env: BTreeMap::new(),
             size: None,
             display: None,

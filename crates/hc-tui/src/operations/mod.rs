@@ -440,19 +440,49 @@ pub enum StoreEvent {
 
 struct QueuedRequest {
     request: Request,
-    /// End-to-end deadline measured from submission so queued requests never
-    /// reset their timeout after waiting behind earlier work in the same lane.
-    deadline: std::time::Instant,
+    /// When the action was submitted, used to bound stale queued work while
+    /// still granting a minimum execution window after brief lane stalls.
+    submitted_at: std::time::Instant,
+    /// Per-action execution budget.
+    budget: std::time::Duration,
 }
 
+/// Client-side scheduler for deferred cleanup of unclaimed scrollback snapshots.
+///
+/// `herdr-core`'s `machine.exec` tears down its entire process group as soon as
+/// the command exits, so a remote background `sleep` reaper cannot outlive the
+/// snapshot-writing exec. Scheduling expiry from the client keeps `.unclaimed`
+/// snapshots bounded even when `terminal.run` fails ambiguously or times out.
+#[derive(Clone)]
+pub(super) struct ScrollbackExpiry {
+    tx: mpsc::Sender<(String, Option<String>)>,
+}
+
+impl ScrollbackExpiry {
+    pub(super) fn schedule(&self, path: String, machine: Option<String>) {
+        let _ = self.tx.try_send((path, machine));
+    }
+}
+
+const SCROLLBACK_UNCLAIMED_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_PENDING_SCROLLBACK_EXPIRIES: usize = 16;
+const MAX_LANE_RESPAWNS: u8 = 3;
+const MIN_QUEUED_EXEC_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Store {
+    open: OpenRpc,
     interactive: mpsc::Sender<QueuedRequest>,
     worktree: mpsc::Sender<QueuedRequest>,
     transfer: mpsc::Sender<QueuedRequest>,
     editor: mpsc::Sender<QueuedRequest>,
+    result_tx: mpsc::Sender<Completion>,
     pub results: mpsc::Receiver<Completion>,
+    lane_stopped_tx: mpsc::Sender<Lane>,
     lane_stopped: mpsc::Receiver<Lane>,
     lane_stopped_open: bool,
+    lane_respawns: [u8; 4],
+    scrollback_expiry: ScrollbackExpiry,
+    expiry_task: JoinHandle<()>,
     tasks: [JoinHandle<()>; 4],
 }
 
@@ -461,10 +491,16 @@ pub struct Store {
 /// (hc-proto's `CALL_TIMEOUT` = 120 s) instead of the interactive
 /// default. `WorktreeAdd` checks out a whole tree on the machine, and runs
 /// on its own lane so interactive layout/control actions never queue behind it.
+/// Multi-target `Close` scales with target count so large remote workspaces do
+/// not time out mid-loop.
 fn action_deadline(action: &Action) -> std::time::Duration {
     match action {
         Action::Create(creation) if creation.register_herdr_app => {
             std::time::Duration::from_secs(20)
+        }
+        Action::Close { terminals, .. } => {
+            let extra = terminals.len().saturating_sub(1) as u64;
+            std::time::Duration::from_secs(15u64.saturating_add(extra.saturating_mul(2)).min(60))
         }
         Action::EditScrollback { .. } => std::time::Duration::from_secs(55),
         Action::PutImage { .. } => std::time::Duration::from_secs(120),
@@ -474,6 +510,53 @@ fn action_deadline(action: &Action) -> std::time::Duration {
         Action::WorktreeRemove { .. } => std::time::Duration::from_secs(180),
         _ => std::time::Duration::from_secs(15),
     }
+}
+
+fn lane_index(lane: Lane) -> usize {
+    match lane {
+        Lane::Interactive => 0,
+        Lane::Worktree => 1,
+        Lane::Transfer => 2,
+        Lane::Editor => 3,
+    }
+}
+
+fn lane_capacity(lane: Lane) -> usize {
+    match lane {
+        Lane::Interactive => 16,
+        Lane::Worktree => 8,
+        Lane::Transfer => 8,
+        Lane::Editor => 4,
+    }
+}
+
+fn spawn_scrollback_expiry(
+    open: OpenRpc,
+    mut rx: mpsc::Receiver<(String, Option<String>)>,
+    ttl: std::time::Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timers = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = timers.join_next(), if !timers.is_empty() => {}
+                item = rx.recv() => {
+                    let Some((path, machine)) = item else {
+                        break;
+                    };
+                    if timers.len() >= MAX_PENDING_SCROLLBACK_EXPIRIES {
+                        continue;
+                    }
+                    let open = open.clone();
+                    timers.spawn(async move {
+                        tokio::time::sleep(ttl).await;
+                        rpc_actions::cleanup_unclaimed_scrollback_with_retry(&open, path, machine)
+                            .await;
+                    });
+                }
+            }
+        }
+    })
 }
 
 struct LaneGuard {
@@ -496,6 +579,7 @@ fn spawn_lane(
     mut receive: mpsc::Receiver<QueuedRequest>,
     result_tx: mpsc::Sender<Completion>,
     lane_stopped_tx: mpsc::Sender<Lane>,
+    scrollback_expiry: ScrollbackExpiry,
 ) -> JoinHandle<()> {
     let guard = LaneGuard {
         lane,
@@ -508,20 +592,32 @@ fn spawn_lane(
         while let Some(queued) = receive.recv().await {
             let id = queued.request.id;
             let core = queued.request.core.clone();
-            let remaining = queued
-                .deadline
-                .saturating_duration_since(std::time::Instant::now());
-            let work =
-                if remaining.is_zero() {
-                    Err("Action timed out while queued; it was not executed.".into())
-                } else {
-                    tokio::time::timeout(remaining, rpc::run(&open, &mut client, queued.request))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err("Action timed out; its outcome may be unknown. It was not replayed."
-                            .into())
-                        })
-                };
+            let now = std::time::Instant::now();
+            let queue_age = now.saturating_duration_since(queued.submitted_at);
+            let strict_submission_deadline =
+                matches!(queued.request.action, Action::EditScrollback { .. });
+            let exec_budget = if strict_submission_deadline {
+                queued.budget.saturating_sub(queue_age)
+            } else if queue_age >= queued.budget.saturating_mul(2) {
+                std::time::Duration::ZERO
+            } else {
+                queued
+                    .budget
+                    .saturating_sub(queue_age)
+                    .max(MIN_QUEUED_EXEC_BUDGET.min(queued.budget))
+            };
+            let work = if exec_budget.is_zero() {
+                Err("Action timed out while queued; it was not executed.".into())
+            } else {
+                tokio::time::timeout(
+                    exec_budget,
+                    rpc::run(&open, &mut client, queued.request, &scrollback_expiry),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err("Action timed out; its outcome may be unknown. It was not replayed.".into())
+                })
+            };
             if work.is_err() {
                 client = None;
             }
@@ -543,15 +639,25 @@ fn spawn_lane(
 
 impl Store {
     pub fn new(open: OpenRpc) -> Self {
+        Self::new_with_scrollback_ttl(open, SCROLLBACK_UNCLAIMED_TTL)
+    }
+
+    pub(crate) fn new_with_scrollback_ttl(open: OpenRpc, ttl: std::time::Duration) -> Self {
         // Production passes `hc_proto::client::shared_rpc`, so all four lanes
         // share one framed connection; single-wire unit tests pass a direct
         // opener so dropping `client` on failure closes the wire cleanly.
-        let (interactive_tx, interactive_rx) = mpsc::channel::<QueuedRequest>(16);
-        let (worktree_tx, worktree_rx) = mpsc::channel::<QueuedRequest>(8);
-        let (transfer_tx, transfer_rx) = mpsc::channel::<QueuedRequest>(8);
-        let (editor_tx, editor_rx) = mpsc::channel::<QueuedRequest>(4);
+        let (interactive_tx, interactive_rx) =
+            mpsc::channel::<QueuedRequest>(lane_capacity(Lane::Interactive));
+        let (worktree_tx, worktree_rx) =
+            mpsc::channel::<QueuedRequest>(lane_capacity(Lane::Worktree));
+        let (transfer_tx, transfer_rx) =
+            mpsc::channel::<QueuedRequest>(lane_capacity(Lane::Transfer));
+        let (editor_tx, editor_rx) = mpsc::channel::<QueuedRequest>(lane_capacity(Lane::Editor));
         let (result_tx, results) = mpsc::channel(32);
         let (lane_stopped_tx, lane_stopped) = mpsc::channel(8);
+        let (expiry_tx, expiry_rx) = mpsc::channel(MAX_PENDING_SCROLLBACK_EXPIRIES);
+        let scrollback_expiry = ScrollbackExpiry { tx: expiry_tx };
+        let expiry_task = spawn_scrollback_expiry(open.clone(), expiry_rx, ttl);
         let tasks = [
             spawn_lane(
                 Lane::Interactive,
@@ -559,6 +665,7 @@ impl Store {
                 interactive_rx,
                 result_tx.clone(),
                 lane_stopped_tx.clone(),
+                scrollback_expiry.clone(),
             ),
             spawn_lane(
                 Lane::Worktree,
@@ -566,6 +673,7 @@ impl Store {
                 worktree_rx,
                 result_tx.clone(),
                 lane_stopped_tx.clone(),
+                scrollback_expiry.clone(),
             ),
             spawn_lane(
                 Lane::Transfer,
@@ -573,19 +681,61 @@ impl Store {
                 transfer_rx,
                 result_tx.clone(),
                 lane_stopped_tx.clone(),
+                scrollback_expiry.clone(),
             ),
-            spawn_lane(Lane::Editor, open, editor_rx, result_tx, lane_stopped_tx),
+            spawn_lane(
+                Lane::Editor,
+                open.clone(),
+                editor_rx,
+                result_tx.clone(),
+                lane_stopped_tx.clone(),
+                scrollback_expiry.clone(),
+            ),
         ];
         Self {
+            open,
             interactive: interactive_tx,
             worktree: worktree_tx,
             transfer: transfer_tx,
             editor: editor_tx,
+            result_tx,
             results,
+            lane_stopped_tx,
             lane_stopped,
             lane_stopped_open: true,
+            lane_respawns: [0; 4],
+            scrollback_expiry,
+            expiry_task,
             tasks,
         }
+    }
+
+    /// Respawns a stopped execution lane up to [`MAX_LANE_RESPAWNS`] times so a
+    /// transient worker panic does not wedge the UI until restart, while still
+    /// failing closed against a crash loop.
+    pub fn respawn_lane(&mut self, lane: Lane) -> bool {
+        let idx = lane_index(lane);
+        if self.lane_respawns[idx] >= MAX_LANE_RESPAWNS {
+            return false;
+        }
+        self.lane_respawns[idx] = self.lane_respawns[idx].saturating_add(1);
+        let (tx, rx) = mpsc::channel::<QueuedRequest>(lane_capacity(lane));
+        match lane {
+            Lane::Interactive => self.interactive = tx,
+            Lane::Worktree => self.worktree = tx,
+            Lane::Transfer => self.transfer = tx,
+            Lane::Editor => self.editor = tx,
+        }
+        self.tasks[idx].abort();
+        self.tasks[idx] = spawn_lane(
+            lane,
+            self.open.clone(),
+            rx,
+            self.result_tx.clone(),
+            self.lane_stopped_tx.clone(),
+            self.scrollback_expiry.clone(),
+        );
+        true
     }
 
     pub fn submit(&self, request: Request) -> Result<(), String> {
@@ -595,9 +745,14 @@ impl Store {
             Lane::Transfer => &self.transfer,
             Lane::Editor => &self.editor,
         };
-        let deadline = std::time::Instant::now() + action_deadline(&request.action);
+        let budget = action_deadline(&request.action);
+        let submitted_at = std::time::Instant::now();
         sender
-            .try_send(QueuedRequest { request, deadline })
+            .try_send(QueuedRequest {
+                request,
+                submitted_at,
+                budget,
+            })
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => {
                     "Actions are busy; try again after the pending action finishes".into()
@@ -638,18 +793,13 @@ impl Store {
 
     #[cfg(test)]
     pub fn abort_lane_for_test(&self, lane: Lane) {
-        let index = match lane {
-            Lane::Interactive => 0,
-            Lane::Worktree => 1,
-            Lane::Transfer => 2,
-            Lane::Editor => 3,
-        };
-        self.tasks[index].abort();
+        self.tasks[lane_index(lane)].abort();
     }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
+        self.expiry_task.abort();
         for task in &self.tasks {
             task.abort();
         }

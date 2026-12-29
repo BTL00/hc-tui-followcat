@@ -112,6 +112,7 @@ pub(super) async fn run(
     open: &OpenRpc,
     cached: &mut Option<Client>,
     request: Request,
+    scrollback_expiry: &ScrollbackExpiry,
 ) -> Result<Outcome, String> {
     if cached.as_ref().is_none_or(Client::is_closed) {
         *cached = Some(open().await.map_err(|e| e.to_string())?);
@@ -353,12 +354,20 @@ pub(super) async fn run(
             // because later preflight RPCs ran after index 0's initial check.
             for (terminal, created_ms) in terminals {
                 if multi_target {
+                    let machine_key = terminal.split_once('/').map(|(m, _)| m.to_owned());
+                    let has_herdr_app = foreign_docs
+                        .get(&machine_key)
+                        .is_some_and(|doc| !doc.is_null());
                     verify_close_target(
                         client,
                         &terminal,
                         created_ms,
                         memberships.get(&terminal),
-                        None,
+                        if has_herdr_app {
+                            None
+                        } else {
+                            Some(&mut foreign_docs)
+                        },
                     )
                     .await?;
                 }
@@ -403,7 +412,7 @@ pub(super) async fn run(
                 Outcome::Written(Box::new(written))
             }))
         }
-        action => rpc_actions::run_action(client, action).await,
+        action => rpc_actions::run_action(client, action, scrollback_expiry).await,
     }
 }
 

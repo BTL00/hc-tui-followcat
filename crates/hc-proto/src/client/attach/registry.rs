@@ -31,7 +31,7 @@ use super::Attach;
 #[derive(Clone)]
 struct PublishedConn {
     conn: Arc<Conn>,
-    _lease: Arc<Ticket>,
+    _lease: Option<Arc<Ticket>>,
 }
 
 /// A lazily connected shared attach connection for one endpoint: clone it
@@ -117,12 +117,15 @@ impl ConnectConfig {
                 conn
             }
         };
-        let lease = conn
-            .try_claim()
-            .ok_or(AttachError::Open(crate::client::Error::Closed))?;
+        // If the freshly negotiated connection already transitioned to `Closing`
+        // (e.g. immediate post-hello EOF on the reader task), publish it with
+        // `_lease: None` so `AttachConn::attach` takes its normal single retry
+        // and preserves backend diagnostics (`conn.diagnose`) rather than
+        // dropping stderr details as a bare `Open(Closed)`.
+        let lease = conn.try_claim().map(Arc::new);
         Ok(PublishedConn {
             conn,
-            _lease: Arc::new(lease),
+            _lease: lease,
         })
     }
 }
@@ -309,7 +312,7 @@ impl AttachConn {
                         let lease = conn.try_claim()?;
                         Some(PublishedConn {
                             conn,
-                            _lease: Arc::new(lease),
+                            _lease: Some(Arc::new(lease)),
                         })
                     })
                 },

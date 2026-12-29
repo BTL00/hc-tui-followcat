@@ -476,3 +476,167 @@ fn unwraps_tool_call_markdown_and_flag_wrappers_while_keeping_path_parens() {
         );
     }
 }
+
+#[test]
+fn resolve_pane_link_stitches_tui_hard_wrapped_sandbox_paths_and_urls() {
+    // Exact Codex CLI hard-wrapped layout: explicit `\r\n` + 2-space continuation
+    // indent splitting `(sandbox:/mnt/data/skill187/fastview-14-390.png)` and
+    // two sibling links across four viewport rows.
+    let mut vt = hc_vt::Vt::new(66, 8, 1024);
+    vt.feed(
+        concat!(
+            "\u{624b}\u{673a}\u{7aef}\u{54cd}\u{5e94} (sandbox:/mnt/data/skill187/\r\n",
+            "  fastview-14-390.png) \u{00b7} \u{672c}\u{4eba}\u{68c0}\u{5b9a} (sandbox:/mnt/data/skill187/\r\n",
+            "  own-14-390.png) \u{00b7} \u{7535}\u{8111}\u{7aef}\u{54cd}\u{5e94} (sandbox:/mnt/data/skill187/\r\n",
+            "  team-14-1280.png)\r\n",
+        )
+        .as_bytes(),
+    );
+
+    // Click first half on row 0 (`skill187/`) and second half on row 1 (`fastview-14-390.png`).
+    for (col, row) in [(32, 0), (6, 1)] {
+        assert_eq!(
+            resolve_pane_link(&vt, col, row),
+            Some(ResolvedLink::File(FileLink {
+                raw: "sandbox:/mnt/data/skill187/fastview-14-390.png".into(),
+                path: "/mnt/data/skill187/fastview-14-390.png".into(),
+                line: None,
+                end_line: None,
+                column: None,
+            })),
+            "failed at ({col}, {row})"
+        );
+    }
+    // Second and third links stitched on both halves.
+    assert_eq!(
+        resolve_pane_link(&vt, 46, 1),
+        Some(ResolvedLink::File(FileLink {
+            raw: "sandbox:/mnt/data/skill187/own-14-390.png".into(),
+            path: "/mnt/data/skill187/own-14-390.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt, 6, 2),
+        Some(ResolvedLink::File(FileLink {
+            raw: "sandbox:/mnt/data/skill187/own-14-390.png".into(),
+            path: "/mnt/data/skill187/own-14-390.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt, 44, 2),
+        Some(ResolvedLink::File(FileLink {
+            raw: "sandbox:/mnt/data/skill187/team-14-1280.png".into(),
+            path: "/mnt/data/skill187/team-14-1280.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt, 8, 3),
+        Some(ResolvedLink::File(FileLink {
+            raw: "sandbox:/mnt/data/skill187/team-14-1280.png".into(),
+            path: "/mnt/data/skill187/team-14-1280.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+
+    // 3-line hard-wrapped path + hard-wrapped HTTPS URL.
+    let mut vt3 = hc_vt::Vt::new(40, 8, 1024);
+    vt3.feed(
+        concat!(
+            "audio (/home/alice/projects/long-dir-\r\n",
+            "  part-two/audio_clips/\r\n",
+            "  theme_track_01.m4a) done\r\n",
+            "link https://github.com/followcat/\r\n",
+            "  hc-tui/issues/187 ok\r\n",
+        )
+        .as_bytes(),
+    );
+    for (col, row) in [(20, 0), (8, 1), (8, 2)] {
+        assert_eq!(
+            resolve_pane_link(&vt3, col, row),
+            Some(ResolvedLink::File(FileLink {
+                raw: "/home/alice/projects/long-dir-part-two/audio_clips/theme_track_01.m4a".into(),
+                path: "/home/alice/projects/long-dir-part-two/audio_clips/theme_track_01.m4a"
+                    .into(),
+                line: None,
+                end_line: None,
+                column: None,
+            })),
+            "3-line path failed at ({col}, {row})"
+        );
+    }
+    for (col, row) in [(12, 3), (6, 4)] {
+        assert_eq!(
+            resolve_pane_link(&vt3, col, row),
+            Some(ResolvedLink::Web(
+                "https://github.com/followcat/hc-tui/issues/187".into()
+            )),
+            "wrapped URL failed at ({col}, {row})"
+        );
+    }
+
+    // Hard column-edge mid-word wrap (flush at col 40 of 40) stitches cleanly,
+    // while a completed filename near the margin followed by prose does NOT.
+    let mut vt4 = hc_vt::Vt::new(40, 8, 1024);
+    vt4.feed(
+        concat!(
+            "see /home/alice/projects/arkham-handoff/\r\n",
+            "s128_bgm_v2_combat_01.m4a\r\n",
+            "saved /home/alice/projects/demo/docs.png\r\n",
+            "successfully after tests.\r\n",
+            "/tmp/one.png\r\n",
+            "/tmp/two.png\r\n",
+            "sandbox:/mnt/data/skill187/\r\n",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        resolve_pane_link(&vt4, 10, 1),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/arkham-handoff/s128_bgm_v2_combat_01.m4a".into(),
+            path: "/home/alice/projects/arkham-handoff/s128_bgm_v2_combat_01.m4a".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt4, 20, 2),
+        Some(ResolvedLink::File(FileLink {
+            raw: "/home/alice/projects/demo/docs.png".into(),
+            path: "/home/alice/projects/demo/docs.png".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(resolve_pane_link(&vt4, 4, 3), None);
+    // Separate lines in a list never stitch together.
+    assert_eq!(
+        resolve_pane_link(&vt4, 4, 4).map(|l| match l {
+            ResolvedLink::File(f) => f.path,
+            ResolvedLink::Web(u) => u,
+        }),
+        Some("/tmp/one.png".into())
+    );
+    assert_eq!(
+        resolve_pane_link(&vt4, 4, 5).map(|l| match l {
+            ResolvedLink::File(f) => f.path,
+            ResolvedLink::Web(u) => u,
+        }),
+        Some("/tmp/two.png".into())
+    );
+    // Standalone directory URI with trailing `/` is not treated as a regular file.
+    assert_eq!(resolve_pane_link(&vt4, 10, 6), None);
+    assert_eq!(parse_file_uri("sandbox:/mnt/data/skill187/"), None);
+}

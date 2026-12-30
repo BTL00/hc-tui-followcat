@@ -4,6 +4,12 @@ All notable changes to hc-tui are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.67 — 2026-12-30
+
+### Changed
+
+- Expanded the built-in `hc-tui` agent skill (`hc-tui --skill` / `skills/hc-tui/SKILL.md`) with guidance for discovering and coordinating existing agents across tabs, workspaces, remote machines (`--on`, `<machine>/<tN>`, remote report-back and filesystem/env isolation), separate `HC_SESSION` cores, and multi-agent parallel handoffs.
+
 ## 0.1.66 — 2026-12-30
 
 ### Added

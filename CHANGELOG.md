@@ -4,6 +4,13 @@ All notable changes to hc-tui are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- hc-tui only: recognize editor local-file URIs (`vscode://file/...`, `vscode-insiders://file/...`, `cursor://file/...`, `windsurf://file/...`) in OSC 8 hyperlinks and wrapped plain text (matching Codex CLI's default `file_opener = "vscode"`), rejecting non-`file/` extension and remote-authority URIs.
+- hc-tui only: right-clicking a recognized web or file link inside a pane prepends link actions (`Open link` / `Copy link` or `Preview file` / `Play audio` / `Open in editor` / `Open file` and `Copy file path` via OSC 52) at the top of the pane context menu as a zero-config fallback when outer terminals or `tmux` intercept `Ctrl+Click`.
+
 ## 0.1.67 — 2026-12-30
 
 ### Changed

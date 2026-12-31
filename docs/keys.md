@@ -180,13 +180,18 @@ moving the pointer over a recognized link shows a one-line target hint at the bo
 area.
 
 `Ctrl+Left-Click` (or `Super+Left-Click`) inside a pane or popup activates the target under the
-cursor (checking OSC 8 links first and falling back to plain text across soft-wrapped lines):
+cursor (checking OSC 8 links first and falling back to plain text across soft-wrapped lines).
+Right-clicking a recognized link inside a pane also prepends link actions at the top of the pane
+context menu (`Open link` / `Copy link` for web URLs, or `Preview file` / `Play audio` /
+`Open in editor` / `Open file` and `Copy file path` for file links), which stays usable when an
+outer terminal or `tmux` intercepts `Ctrl+Click`:
 
 - **`http://` and `https://` URLs** open directly on the client host via `xdg-open` (Linux) or
   `open` (macOS).
-- **File links (hc-tui only)** — OSC 8 `file://` URIs (empty authority or `localhost`),
-  `sandbox:/...` paths, and plain-text paths (`~/...`, `./...`, `../...`, `$PWD/...`,
-  `$HOME/...`, `/...`, or relative paths with `:line`, `:line:col`, `:start-end`, or
+- **File links (hc-tui only)** — OSC 8 `file://` URIs (empty authority or `localhost`), editor
+  local-file URIs (`vscode://file/...`, `vscode-insiders://file/...`, `cursor://file/...`,
+  `windsurf://file/...`), `sandbox:/...` paths, and plain-text paths (`~/...`, `./...`, `../...`,
+  `$PWD/...`, `$HOME/...`, `/...`, or relative paths with `:line`, `:line:col`, `:start-end`, or
   `#Lstart[-Lend]` suffixes) — open in the built-in read-only **Quick Preview** modal by default.
   Non-HTML file links are never passed to `xdg-open` or `open`.
 

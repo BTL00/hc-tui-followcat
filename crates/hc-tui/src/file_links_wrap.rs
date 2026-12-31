@@ -6,7 +6,10 @@ use hc_vt::{LogicalLine, LogicalLineWindow};
 use unicode_width::UnicodeWidthStr;
 
 use super::path_ops::has_known_bare_extension;
-use super::{strip_ascii_prefix, token_bounds_at, trim_token_wrappers};
+use super::{
+    EDITOR_FILE_URI_SCHEMES, strip_ascii_prefix, strip_editor_file_uri_prefix, token_bounds_at,
+    trim_token_wrappers,
+};
 
 /// Maximum stitched token length (matches `MAX_PATH_BYTES` in `file_links.rs`).
 const MAX_STITCHED_BYTES: usize = 2048;
@@ -195,6 +198,11 @@ fn incomplete_uri_scheme(prefix: &str) -> Option<&'static str> {
         Some("http:")
     } else if core.eq_ignore_ascii_case("https:") {
         Some("https:")
+    } else if let Some(stem) = core.strip_suffix(':') {
+        EDITOR_FILE_URI_SCHEMES
+            .iter()
+            .copied()
+            .find(|scheme| stem.eq_ignore_ascii_case(scheme))
     } else {
         None
     }
@@ -222,9 +230,9 @@ fn disqualified_continuation_head(prev_prefix: &str, next_head: &str) -> bool {
                 || ends_ascii_ci(prev_prefix, "https:")));
     if let Some(scheme) = uri_scheme {
         let valid_slash = match scheme {
-            "http:" | "https:" => next_head.starts_with("//"),
             "sandbox:" | "file:" => next_head.starts_with('/'),
-            _ => false,
+            "http:" | "https:" => next_head.starts_with("//"),
+            _ => strip_ascii_prefix(next_head, "//file").is_some(),
         };
         if !valid_slash {
             return true;
@@ -242,6 +250,7 @@ fn disqualified_continuation_head(prev_prefix: &str, next_head: &str) -> bool {
         || strip_ascii_prefix(next_head, "https://").is_some()
         || strip_ascii_prefix(next_head, "file:/").is_some()
         || strip_ascii_prefix(next_head, "sandbox:/").is_some()
+        || strip_editor_file_uri_prefix(next_head).is_some()
     {
         return true;
     }
@@ -360,6 +369,7 @@ fn looks_like_link_prefix(prefix: &str) -> bool {
         || strip_ascii_prefix(core, "https://").is_some()
         || strip_ascii_prefix(core, "file:/").is_some()
         || strip_ascii_prefix(core, "sandbox:/").is_some()
+        || strip_editor_file_uri_prefix(core).is_some()
         || core.contains('/')
 }
 

@@ -825,3 +825,153 @@ fn hard_wrap_stitching_preserves_complete_urls_independent_paths_and_uri_scheme_
         }))
     );
 }
+
+#[test]
+fn parse_file_uri_supports_editor_file_schemes_and_rejects_non_file_authorities() {
+    assert_eq!(
+        parse_file_uri("vscode://file/home/alice/repo/src/lib.rs:42:7"),
+        Some(FileLink {
+            raw: "vscode://file/home/alice/repo/src/lib.rs:42:7".into(),
+            path: "/home/alice/repo/src/lib.rs".into(),
+            line: Some(42),
+            end_line: None,
+            column: Some(7),
+        })
+    );
+    assert_eq!(
+        parse_file_uri("vscode://file//home/alice/my%20doc%20%E4%B8%AD%E6%96%87.html?windowId=_blank#L10-L20"),
+        Some(FileLink {
+            raw: "vscode://file//home/alice/my%20doc%20%E4%B8%AD%E6%96%87.html?windowId=_blank#L10-L20"
+                .into(),
+            path: "/home/alice/my doc 中文.html".into(),
+            line: Some(10),
+            end_line: Some(20),
+            column: None,
+        })
+    );
+    assert_eq!(
+        parse_file_uri("vscode-insiders://file/work/index.html"),
+        Some(FileLink {
+            raw: "vscode-insiders://file/work/index.html".into(),
+            path: "/work/index.html".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        parse_file_uri("cursor://file/work/app.py:12-18"),
+        Some(FileLink {
+            raw: "cursor://file/work/app.py:12-18".into(),
+            path: "/work/app.py".into(),
+            line: Some(12),
+            end_line: Some(18),
+            column: None,
+        })
+    );
+    assert_eq!(
+        parse_file_uri("WINDSURF://FILE/work/notes.md"),
+        Some(FileLink {
+            raw: "WINDSURF://FILE/work/notes.md".into(),
+            path: "/work/notes.md".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        })
+    );
+
+    // Reject extension commands, remote authorities, empty paths, directories, and bad encodings.
+    for rejected in [
+        "vscode://ms-python.python/open",
+        "vscode://vscode-remote/ssh-remote+box/home/alice/app.rs",
+        "vscode://file",
+        "vscode://file/",
+        "vscode://file///",
+        "vscode://file/home/alice/dir/",
+        "vscode://file/tmp/bad%00null.txt",
+        "vscode://file/tmp/bad%zz.txt",
+        "cursor://settings/editor.fontSize",
+        "windsurf://extension/foo",
+    ] {
+        assert_eq!(
+            parse_file_uri(rejected),
+            None,
+            "unexpected match for {rejected:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_pane_link_handles_editor_osc8_and_wrapped_plain_text_uris() {
+    let mut vt = hc_vt::Vt::new(36, 8, 1024);
+    vt.feed(
+        b"\x1b]8;;vscode://file/home/alice/demo/index.html\x1b\\\xe6\x9f\xa5\xe7\x9c\x8b\xe6\xbc\x94\xe7\xa4\xba\x1b]8;;\x1b\\\r\n",
+    );
+    vt.feed(b"\x1b]8;;cursor://file/work/app.rs\x1b\\app.rs:14-18\x1b]8;;\x1b\\\r\n");
+    vt.feed(b"\x1b]8;;vscode://ms-python.python/open\x1b\\src/safe.rs:1\x1b]8;;\x1b\\\r\n");
+    vt.feed(b"open (vscode:\r\n");
+    vt.feed(b"  //file/home/alice/report.html)\r\n");
+    vt.feed(b"vscode://file/home/alice/first.rs\r\n");
+    vt.feed(b"vscode://file/home/alice/second.rs");
+
+    // Non-path CJK display label backed by a `vscode://file/...` OSC 8 hyperlink.
+    assert_eq!(
+        resolve_pane_link(&vt, 2, 0),
+        Some(ResolvedLink::File(FileLink {
+            raw: "vscode://file/home/alice/demo/index.html".into(),
+            path: "/home/alice/demo/index.html".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+
+    // Editor OSC 8 URI without line inherits line range from the visible label.
+    assert_eq!(
+        resolve_pane_link(&vt, 2, 1),
+        Some(ResolvedLink::File(FileLink {
+            raw: "cursor://file/work/app.rs".into(),
+            path: "/work/app.rs".into(),
+            line: Some(14),
+            end_line: Some(18),
+            column: None,
+        }))
+    );
+
+    // Non-file editor OSC 8 URI must not fall back to plain text underneath.
+    assert_eq!(resolve_pane_link(&vt, 2, 2), None);
+
+    // Hard-wrapped plain-text `vscode:` + `//file/...` stitches cleanly.
+    assert_eq!(
+        resolve_pane_link(&vt, 6, 4),
+        Some(ResolvedLink::File(FileLink {
+            raw: "vscode://file/home/alice/report.html".into(),
+            path: "/home/alice/report.html".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+
+    // Adjacent standalone editor URIs on consecutive lines must not merge.
+    assert_eq!(
+        resolve_pane_link(&vt, 4, 5),
+        Some(ResolvedLink::File(FileLink {
+            raw: "vscode://file/home/alice/first.rs".into(),
+            path: "/home/alice/first.rs".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+    assert_eq!(
+        resolve_pane_link(&vt, 4, 6),
+        Some(ResolvedLink::File(FileLink {
+            raw: "vscode://file/home/alice/second.rs".into(),
+            path: "/home/alice/second.rs".into(),
+            line: None,
+            end_line: None,
+            column: None,
+        }))
+    );
+}

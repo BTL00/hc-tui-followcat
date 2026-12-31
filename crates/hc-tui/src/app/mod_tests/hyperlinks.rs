@@ -4,12 +4,13 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hc_vt::Mods;
+use hc_vt::{Key, Mods};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Rect, Size};
 
+use super::machines_popup::press;
 use super::*;
 use crate::ansi::{AnsiBackend, FrameCursor, HostCursor};
 use crate::app::input::{MouseButton, MouseEventKind, MouseInput};
@@ -233,4 +234,154 @@ async fn open_url_failure_surfaces_a_notice() {
         "{}",
         notice.body
     );
+}
+
+fn right_click(app: &mut App, col: u16, row: u16) {
+    app.on_mouse(MouseInput {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        col,
+        row,
+        mods: Mods::NONE,
+        sgr_position: None,
+    });
+}
+
+#[tokio::test]
+async fn right_click_on_web_link_offers_open_and_copy_in_pane_context_menu() {
+    let mut vt = hc_vt::Vt::new(60, 10, 1024);
+    vt.feed(b"see https://example.com/demo ok");
+    let (mut app, opened) = app_with_vt(vt);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sent_hook = Arc::clone(&sent);
+    app.host_control = Box::new(move |bytes: &[u8]| {
+        sent_hook.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    });
+    draw_to(&mut app, 80, 24);
+    let rect = app.hit_map.panes[0].inner_rect;
+
+    // Right-click on the URL opens the pane menu with Open link + Copy link at the top.
+    right_click(&mut app, rect.x + 8, rect.y);
+    let items = app.menu.as_ref().expect("context menu open").items();
+    assert_eq!(items[0].label, "Open link");
+    assert_eq!(items[1].label, "Copy link");
+    assert_eq!(items[2].label, "Rename pane");
+
+    // Activating item 0 opens the URL via `open_url`.
+    press(&mut app, Key::Enter);
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        ["https://example.com/demo"]
+    );
+
+    // Reopen and activate item 1 ("Copy link"): writes OSC 52 with the URL.
+    right_click(&mut app, rect.x + 8, rect.y);
+    press(&mut app, Key::ArrowDown);
+    press(&mut app, Key::Enter);
+    let expected_osc52 = crate::selection::osc52_sequence(b"https://example.com/demo");
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == expected_osc52.as_bytes()),
+        "expected OSC 52 clipboard payload for web URL"
+    );
+
+    // Right-click on plain non-link text omits link items.
+    right_click(&mut app, rect.x, rect.y);
+    let plain_items = app.menu.as_ref().expect("context menu open").items();
+    assert_eq!(plain_items[0].label, "Rename pane");
+}
+
+#[tokio::test]
+async fn right_click_on_editor_osc8_file_link_previews_and_copies_even_under_mouse_tracking() {
+    let mut vt = hc_vt::Vt::new(60, 10, 1024);
+    // Child enables mouse tracking (?1000h/?1006h) and emits a Codex-style
+    // `vscode://file/...` OSC 8 link with non-path CJK display text.
+    vt.feed(
+        b"\x1b[?1000h\x1b[?1006h\x1b]8;;vscode://file/home/alice/demo/index.html:12\x1b\\\xe6\x9f\xa5\xe7\x9c\x8b\xe6\xbc\x94\xe7\xa4\xba\x1b]8;;\x1b\\",
+    );
+    let (mut app, opened) = app_with_vt(vt);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sent_hook = Arc::clone(&sent);
+    app.host_control = Box::new(move |bytes: &[u8]| {
+        sent_hook.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    });
+    draw_to(&mut app, 80, 24);
+    let hit = app.hit_map.panes[0].clone();
+
+    // Right-click on a pane border outside `inner_rect` must not match cell (0, 0).
+    let bordered = crate::chrome::render::PaneHit {
+        rect: Rect::new(hit.inner_rect.x, hit.inner_rect.y, 20, 10),
+        inner_rect: Rect::new(hit.inner_rect.x + 1, hit.inner_rect.y + 1, 18, 8),
+        scrollbar_rect: None,
+        scroll: None,
+        pane_id: hit.pane_id.clone(),
+    };
+    app.hit_map.panes = vec![bordered.clone()];
+    right_click(&mut app, bordered.rect.x, bordered.rect.y);
+    let border_items = app.menu.as_ref().expect("context menu open").items();
+    assert_eq!(border_items[0].label, "Rename pane");
+    app.menu = None;
+    app.hit_map.panes = vec![hit.clone()];
+
+    // Right-click on the OSC 8 CJK link opens the pane menu with Preview file + Copy file path.
+    right_click(&mut app, hit.inner_rect.x + 2, hit.inner_rect.y);
+    let items = app.menu.as_ref().expect("context menu open").items();
+    assert_eq!(items[0].label, "Preview file");
+    assert_eq!(items[1].label, "Copy file path");
+    assert_eq!(items[2].label, "Rename pane");
+
+    // Activating "Copy file path" copies the resolved path with line suffix via OSC 52.
+    press(&mut app, Key::ArrowDown);
+    press(&mut app, Key::Enter);
+    let expected_osc52 = crate::selection::osc52_sequence(b"/home/alice/demo/index.html:12");
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == expected_osc52.as_bytes()),
+        "expected OSC 52 clipboard payload for resolved file path"
+    );
+
+    // Reopen and activate "Preview file": opens Quick Preview modal, never `open_url`.
+    right_click(&mut app, hit.inner_rect.x + 2, hit.inner_rect.y);
+    press(&mut app, Key::Enter);
+    assert!(opened.lock().unwrap().is_empty());
+    let modal = app
+        .file_preview
+        .as_ref()
+        .expect("file preview modal should open");
+    assert_eq!(modal.resolved_path, "/home/alice/demo/index.html");
+    assert_eq!(modal.link.line, Some(12));
+}
+
+#[tokio::test]
+async fn right_click_file_link_label_matches_action_and_media_type() {
+    let mut vt = hc_vt::Vt::new(60, 10, 1024);
+    vt.feed(b"notes.md  theme.mp3");
+    let (mut app, _) = app_with_vt(vt);
+    draw_to(&mut app, 80, 24);
+    let rect = app.hit_map.panes[0].inner_rect;
+
+    // Audio link shows "Play audio" in Preview mode.
+    right_click(&mut app, rect.x + 12, rect.y);
+    assert_eq!(app.menu.as_ref().unwrap().items()[0].label, "Play audio");
+    app.menu = None;
+
+    // Editor mode shows "Open in editor" for text files.
+    app.shell.file_link_action = crate::config::FileLinkAction::Editor;
+    right_click(&mut app, rect.x + 2, rect.y);
+    assert_eq!(
+        app.menu.as_ref().unwrap().items()[0].label,
+        "Open in editor"
+    );
+    app.menu = None;
+
+    // External mode with configured opener shows "Open file".
+    app.shell.file_link_action = crate::config::FileLinkAction::External;
+    app.shell.file_link_opener = vec!["code".into(), "{path}".into()];
+    right_click(&mut app, rect.x + 2, rect.y);
+    assert_eq!(app.menu.as_ref().unwrap().items()[0].label, "Open file");
 }

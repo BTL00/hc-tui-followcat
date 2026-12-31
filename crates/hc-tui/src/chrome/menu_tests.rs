@@ -1,4 +1,4 @@
-use super::{ContextMenu, ContextMenuAction, ContextMenuTarget};
+use super::{ContextMenu, ContextMenuAction, ContextMenuTarget, PaneContextLink};
 use crate::chrome::snapshot::ClientEndpointId;
 
 fn labels(menu: &ContextMenu) -> Vec<&'static str> {
@@ -106,6 +106,7 @@ fn pane_items_match_reference() {
         mouse_tracking_bypassed: false,
         right_click_passthrough: false,
         select_reporting_panes: false,
+        link: None,
     });
     assert_eq!(
         labels(&pane),
@@ -128,6 +129,7 @@ fn pane_items_match_reference() {
         mouse_tracking_bypassed: false,
         right_click_passthrough: true,
         select_reporting_panes: true,
+        link: None,
     });
     assert_eq!(
         labels(&full),
@@ -152,6 +154,7 @@ fn pane_items_match_reference() {
         mouse_tracking_bypassed: false,
         right_click_passthrough: false,
         select_reporting_panes: false,
+        link: None,
     });
     assert!(labels(&tracking).contains(&"Pause pane mouse tracking"));
     assert_eq!(
@@ -172,8 +175,60 @@ fn pane_items_match_reference() {
         mouse_tracking_bypassed: true,
         right_click_passthrough: false,
         select_reporting_panes: false,
+        link: None,
     });
     assert!(labels(&paused).contains(&"Resume pane mouse tracking"));
+}
+
+#[test]
+fn pane_items_prepend_link_actions_when_pointer_hits_a_link() {
+    let web = menu(ContextMenuTarget::Pane {
+        pane_id: "p".into(),
+        workspace_id: "s".into(),
+        source_pane_id: None,
+        has_manual_label: false,
+        mouse_tracking_active: false,
+        mouse_tracking_bypassed: false,
+        right_click_passthrough: false,
+        select_reporting_panes: false,
+        link: Some(PaneContextLink {
+            link: crate::file_links::ResolvedLink::Web("https://example.com".into()),
+            open_label: "Open link",
+        }),
+    });
+    let web_items = web.items();
+    assert_eq!(web_items[0].label, "Open link");
+    assert_eq!(web_items[0].action, ContextMenuAction::ActivateLink);
+    assert_eq!(web_items[1].label, "Copy link");
+    assert_eq!(web_items[1].action, ContextMenuAction::CopyLink);
+    assert_eq!(web_items[2].label, "Rename pane");
+
+    let file = menu(ContextMenuTarget::Pane {
+        pane_id: "p".into(),
+        workspace_id: "s".into(),
+        source_pane_id: None,
+        has_manual_label: false,
+        mouse_tracking_active: false,
+        mouse_tracking_bypassed: false,
+        right_click_passthrough: false,
+        select_reporting_panes: false,
+        link: Some(PaneContextLink {
+            link: crate::file_links::ResolvedLink::File(crate::file_links::FileLink {
+                raw: "vscode://file/home/alice/demo.html".into(),
+                path: "/home/alice/demo.html".into(),
+                line: None,
+                end_line: None,
+                column: None,
+            }),
+            open_label: "Preview file",
+        }),
+    });
+    let file_items = file.items();
+    assert_eq!(file_items[0].label, "Preview file");
+    assert_eq!(file_items[0].action, ContextMenuAction::ActivateLink);
+    assert_eq!(file_items[1].label, "Copy file path");
+    assert_eq!(file_items[1].action, ContextMenuAction::CopyLink);
+    assert_eq!(file_items[2].label, "Rename pane");
 }
 
 #[test]

@@ -66,9 +66,26 @@ impl FileLink {
 /// when stitching TUI hard-wrapped paths or URLs.
 const HARD_WRAP_LINE_RADIUS: usize = 4;
 
+/// Editor URI schemes whose `://file/<abs-path>` links resolve to local
+/// filesystem paths (e.g. Codex CLI's default `vscode://file/...` opener).
+pub(super) const EDITOR_FILE_URI_SCHEMES: &[&str] =
+    &["vscode", "vscode-insiders", "cursor", "windsurf"];
+
+/// Strips `<editor>://file/` (ASCII case-insensitive) from `text`, returning
+/// the remainder after `://file/`. Rejects non-`file/` authorities such as
+/// extension commands (`vscode://ext/...`) or remote paths
+/// (`vscode://vscode-remote/...`).
+pub(super) fn strip_editor_file_uri_prefix(text: &str) -> Option<&str> {
+    EDITOR_FILE_URI_SCHEMES.iter().find_map(|scheme| {
+        let rest = strip_ascii_prefix(text, scheme)?;
+        strip_ascii_prefix(rest, "://file/")
+    })
+}
+
 /// Resolves a web URL or file link under viewport `(col, row)` of `vt`:
-/// 1. An OSC 8 hyperlink attached to that cell (`http(s)://` or `file://`; an
-///    explicit OSC 8 link with another scheme does not fall back to plain text).
+/// 1. An OSC 8 hyperlink attached to that cell (`http(s)://`, `file://`,
+///    `sandbox:/`, or `<editor>://file/`; an explicit OSC 8 link with another
+///    scheme does not fall back to plain text).
 /// 2. Otherwise, a plain-text `http(s)://` URL or file path covering `(col, row)`,
 ///    stitching both VT soft-wrapped rows and TUI hard-wrapped continuation lines.
 pub(crate) fn resolve_pane_link(vt: &hc_vt::Vt, col: u16, row: u16) -> Option<ResolvedLink> {
@@ -121,11 +138,13 @@ fn visible_location_at_byte(line: &str, byte_idx: usize) -> Option<ParsedLoc> {
         .map(|parsed| (parsed.line, parsed.end_line, parsed.column))
 }
 
-/// Parses an RFC 8089 `file://` URI (empty authority or `localhost` only), or a
-/// single-slash `file:/abs/path` / `sandbox:/abs/path` URI. Rejects remote
-/// authorities (`file://otherhost/...`), control bytes, NULs, and invalid
-/// percent-encoding. Extracts `#Lstart[-Lend]` fragments and trailing
-/// `:line[:col]` / `:start-end` suffixes.
+/// Parses an RFC 8089 `file://` URI (empty authority or `localhost` only), a
+/// single-slash `file:/abs/path` or `sandbox:/abs/path` URI, or an editor
+/// local-file URI (`vscode://file/...`, `vscode-insiders://file/...`,
+/// `cursor://file/...`, `windsurf://file/...`). Rejects remote authorities
+/// (`file://otherhost/...`, `vscode://vscode-remote/...`), extension URIs,
+/// control bytes, NULs, and invalid percent-encoding. Extracts `#Lstart[-Lend]`
+/// fragments and trailing `:line[:col]` / `:start-end` suffixes.
 pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PATH_BYTES {
@@ -155,7 +174,8 @@ pub(crate) fn parse_file_uri(raw: &str) -> Option<FileLink> {
         }
     } else {
         let rest = strip_ascii_prefix(without_query, "file:/")
-            .or_else(|| strip_ascii_prefix(without_query, "sandbox:/"))?;
+            .or_else(|| strip_ascii_prefix(without_query, "sandbox:/"))
+            .or_else(|| strip_editor_file_uri_prefix(without_query))?;
         format!("/{}", rest.trim_start_matches('/'))
     };
     let decoded = percent_decode(&path_raw)?;

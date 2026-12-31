@@ -100,6 +100,7 @@ fn context_menu(app: &mut App) {
             mouse_tracking_bypassed: false,
             right_click_passthrough: false,
             select_reporting_panes: false,
+            link: None,
         },
         x: 0,
         y: 0,

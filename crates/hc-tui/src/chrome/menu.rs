@@ -25,6 +25,8 @@ pub(crate) enum ContextMenuAction {
     RemoveWorktree,
     ToggleGroup,
     NewTab,
+    ActivateLink,
+    CopyLink,
     RenamePane,
     ClearPaneName,
     SwapWithFocusedPane,
@@ -58,6 +60,13 @@ pub(crate) enum ContextMenuAction {
     TogglePinAgent,
 }
 
+/// Link resolved under the pointer when a pane context menu opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaneContextLink {
+    pub link: crate::file_links::ResolvedLink,
+    pub open_label: &'static str,
+}
+
 #[derive(Debug)]
 pub(crate) enum ContextMenuTarget {
     Workspace {
@@ -82,6 +91,7 @@ pub(crate) enum ContextMenuTarget {
         mouse_tracking_bypassed: bool,
         right_click_passthrough: bool,
         select_reporting_panes: bool,
+        link: Option<PaneContextLink>,
     },
     /// `None` is the Local row; `Some(name)` a `machine.list` entry.
     /// `connected` decides whether the row offers New workspace and hides
@@ -193,9 +203,19 @@ impl ContextMenu {
                 mouse_tracking_bypassed,
                 right_click_passthrough,
                 select_reporting_panes,
+                link,
                 ..
             } => {
-                let mut items = vec![item("Rename pane", Action::RenamePane)];
+                let mut items = Vec::new();
+                if let Some(target_link) = link {
+                    items.push(item(target_link.open_label, Action::ActivateLink));
+                    let copy_label = match target_link.link {
+                        crate::file_links::ResolvedLink::Web(_) => "Copy link",
+                        crate::file_links::ResolvedLink::File(_) => "Copy file path",
+                    };
+                    items.push(item(copy_label, Action::CopyLink));
+                }
+                items.push(item("Rename pane", Action::RenamePane));
                 if *has_manual_label {
                     items.push(item("Clear pane name", Action::ClearPaneName));
                 }

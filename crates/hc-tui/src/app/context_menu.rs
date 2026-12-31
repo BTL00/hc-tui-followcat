@@ -7,7 +7,7 @@
 use super::input::{MouseButton, MouseEventKind, MouseInput, TerminalKey};
 use super::*;
 use crate::chrome::machines::EnterAction;
-use crate::chrome::menu::{ContextMenu, ContextMenuAction, ContextMenuTarget};
+use crate::chrome::menu::{ContextMenu, ContextMenuAction, ContextMenuTarget, PaneContextLink};
 use crate::operations::{Action, Change};
 use crossterm::event::KeyCode;
 use ratatui::layout::Position;
@@ -113,14 +113,14 @@ impl App {
             self.open_tab_context_menu(&tab_id, point);
             return;
         }
-        if let Some(pane_id) = self
+        if let Some(hit) = self
             .hit_map
             .panes
             .iter()
             .find(|h| contains(h.rect, point))
-            .map(|h| h.pane_id.clone())
+            .cloned()
         {
-            self.open_pane_context_menu(&pane_id, point);
+            self.open_pane_context_menu(&hit, point);
         }
     }
 
@@ -145,7 +145,8 @@ impl App {
         });
     }
 
-    fn open_pane_context_menu(&mut self, pane_id: &str, point: (u16, u16)) {
+    fn open_pane_context_menu(&mut self, hit: &crate::chrome::render::PaneHit, point: (u16, u16)) {
+        let pane_id = hit.pane_id.as_str();
         let Some(pane) = self
             .projection
             .snapshot
@@ -155,6 +156,31 @@ impl App {
         else {
             return;
         };
+        let link = contains(hit.inner_rect, point)
+            .then(|| {
+                self.displayed_pane(pane_id)
+                    .and_then(|p| p.vt_ref())
+                    .and_then(|vt| {
+                        crate::file_links::resolve_pane_link(
+                            vt,
+                            point.0.saturating_sub(hit.inner_rect.x),
+                            point.1.saturating_sub(hit.inner_rect.y),
+                        )
+                    })
+            })
+            .flatten()
+            .map(|resolved| {
+                let open_label = match &resolved {
+                    crate::file_links::ResolvedLink::Web(_) => "Open link",
+                    crate::file_links::ResolvedLink::File(file) => {
+                        self.file_link_menu_label(pane_id, file)
+                    }
+                };
+                PaneContextLink {
+                    link: resolved,
+                    open_label,
+                }
+            });
         let focused = self.focused.as_deref();
         self.menu = Some(ContextMenu {
             target: ContextMenuTarget::Pane {
@@ -168,6 +194,7 @@ impl App {
                 mouse_tracking_bypassed: self.pane_mouse_tracking_bypassed(pane_id),
                 right_click_passthrough: self.right_click_panes.contains(pane_id),
                 select_reporting_panes: self.shell.select_reporting_panes,
+                link,
             },
             x: point.0,
             y: point.1,
@@ -297,6 +324,7 @@ impl App {
                 pane_id,
                 workspace_id,
                 source_pane_id,
+                link,
                 ..
             } => {
                 let tab_id = self
@@ -307,6 +335,23 @@ impl App {
                     .find(|p| &p.pane_id == pane_id)
                     .map(|p| p.tab_id.clone());
                 match action {
+                    ContextMenuAction::ActivateLink => {
+                        if let Some(target) = link {
+                            match &target.link {
+                                crate::file_links::ResolvedLink::Web(url) => {
+                                    self.open_resolved_url(url);
+                                }
+                                crate::file_links::ResolvedLink::File(file) => {
+                                    self.activate_file_link(pane_id, file.clone());
+                                }
+                            }
+                        }
+                    }
+                    ContextMenuAction::CopyLink => {
+                        if let Some(target) = link {
+                            self.copy_pane_link(pane_id, &target.link);
+                        }
+                    }
                     ContextMenuAction::RenamePane => self.rename_pane_for(pane_id),
                     ContextMenuAction::ClearPaneName => {
                         if let Some(term) = self.view.inventory.get(pane_id) {

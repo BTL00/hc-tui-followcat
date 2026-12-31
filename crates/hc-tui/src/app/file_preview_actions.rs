@@ -14,7 +14,8 @@ use super::input::{MouseEventKind, MouseInput};
 use super::popup::{POPUP_LABEL, PopupPending};
 use crate::config::FileLinkAction;
 use crate::file_links::{
-    ResolvedLink, expand_opener_argv, opener_supports_remote, resolve_pane_link,
+    FileLink, ResolvedLink, expand_opener_argv, opener_supports_remote, resolve_pane_link,
+    resolve_path,
 };
 use crate::operations::Action;
 use crate::popup_size::{PopupSize, resolve_popup_geometry};
@@ -74,6 +75,65 @@ impl App {
         };
         let target = format!("{}{}", modal.resolved_path, modal.link.location_suffix());
         modal.copied_badge = true;
+        let sequence = crate::selection::osc52_sequence(target.as_bytes());
+        let _ = (self.host_control)(sequence.as_bytes());
+        self.show_copy_feedback(Instant::now());
+    }
+
+    pub(super) fn file_link_menu_label(&self, pane_id: &str, file: &FileLink) -> &'static str {
+        let is_audio = crate::file_links::is_audio_path(&file.path);
+        let is_image = crate::file_links::is_image_path(&file.path);
+        match self.shell.file_link_action {
+            FileLinkAction::Preview => {
+                if is_audio {
+                    "Play audio"
+                } else {
+                    "Preview file"
+                }
+            }
+            FileLinkAction::Editor => {
+                if is_audio {
+                    "Play audio"
+                } else if is_image {
+                    "Preview file"
+                } else {
+                    "Open in editor"
+                }
+            }
+            FileLinkAction::External => {
+                let is_remote =
+                    crate::project::machine_of(pane_id).is_some() || self.image_paste_remote;
+                let has_opener = !self.shell.file_link_opener.is_empty()
+                    && !self.shell.file_link_opener[0].trim().is_empty()
+                    && (!is_remote || opener_supports_remote(&self.shell.file_link_opener));
+                if has_opener {
+                    "Open file"
+                } else if is_audio {
+                    "Play audio"
+                } else {
+                    "Preview file"
+                }
+            }
+        }
+    }
+
+    pub(super) fn copy_pane_link(&mut self, pane_id: &str, link: &ResolvedLink) {
+        let target = match link {
+            ResolvedLink::Web(url) => url.clone(),
+            ResolvedLink::File(file) => {
+                let machine = crate::project::machine_of(pane_id);
+                let cwd = self
+                    .view
+                    .inventory
+                    .get(pane_id)
+                    .and_then(crate::workspace_branch::folder);
+                let local_home = (!self.image_paste_remote && machine.is_none())
+                    .then_some(self.branch.home.as_deref())
+                    .flatten();
+                let resolved = resolve_path(&file.path, cwd, local_home);
+                format!("{resolved}{}", file.location_suffix())
+            }
+        };
         let sequence = crate::selection::osc52_sequence(target.as_bytes());
         let _ = (self.host_control)(sequence.as_bytes());
         self.show_copy_feedback(Instant::now());
